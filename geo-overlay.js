@@ -104,6 +104,58 @@ export function getPlanCornerLatLons(transform, width = 1, height = 1) {
   };
 }
 
+// Pick the best consistent Helmert transform from 2+ matched map labels (auto-verified with 3rd point when available)
+export function selectBestAutoTransform(matchedLabels) {
+  if (!Array.isArray(matchedLabels) || matchedLabels.length < 2) return null;
+  let bestTf = null;
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < matchedLabels.length; i++) {
+    for (let j = i + 1; j < matchedLabels.length; j++) {
+      const a = matchedLabels[i];
+      const b = matchedLabels[j];
+      const planDist = Math.hypot(b.planPt.x - a.planPt.x, b.planPt.y - a.planPt.y);
+      if (planDist < 0.16) continue;
+      const tf = computeHelmertTransform(a.planPt, b.planPt, a.geoPt, b.geoPt);
+      if (!tf) continue;
+      // Reject unrealistic scale (map width < 120 m or > 40 km)
+      if (tf.scaleMPerUnit < 120 || tf.scaleMPerUnit > 40000) continue;
+      // Most road plans are roughly north-up or rotated ~90°/180°/270°; small bonus for near-north-up
+      const distFrom0 = Math.min(tf.rotationDeg, 360 - tf.rotationDeg);
+      let score = planDist * 10 + (a.isPlace ? 3 : 0) + (b.isPlace ? 3 : 0) - (distFrom0 > 35 ? 2 : 0);
+
+      // Verify against all remaining labels (consistency check!)
+      let inliers = 0;
+      if (matchedLabels.length >= 3) {
+        const tolM = Math.max(180, tf.scaleMPerUnit * 0.16);
+        for (let k = 0; k < matchedLabels.length; k++) {
+          if (k === i || k === j) continue;
+          const pred = planToLatLon(tf, matchedLabels[k].planPt.x, matchedLabels[k].planPt.y);
+          if (!pred) continue;
+          const m1 = latLonToMercator(pred.lat, pred.lon);
+          const m2 = latLonToMercator(matchedLabels[k].geoPt.lat, matchedLabels[k].geoPt.lon);
+          const errM = Math.hypot(m1.x - m2.x, m1.y - m2.y);
+          if (errM <= tolM) {
+            inliers++;
+            score += 12 - (errM / tolM) * 4;
+          }
+        }
+        // Require at least 1 consistent 3rd point when 3+ labels exist
+        if (inliers === 0) continue;
+      } else {
+        // With only 2 labels, require both to be distinct settlements (places) and near north-up (< 25°)
+        if (!(a.isPlace && b.isPlace && distFrom0 <= 25)) continue;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestTf = { ...tf, matchedPair: [a.text, b.text], verifiedInliers: inliers };
+      }
+    }
+  }
+  return bestTf;
+}
+
 // Compute a Leaflet-compatible rotated/scaled transparent Canvas overlay layer
 // (works for any rotation angle 0..360° and preserves click-through pointer-events: none)
 export function createRotatedPlanLeafletLayer(L, imageEl, transform, { opacity = 0.62 } = {}) {

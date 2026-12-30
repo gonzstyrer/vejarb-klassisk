@@ -866,6 +866,25 @@ select {
   width: 100%;
 }
 
+.map-container.is-drawing {
+  cursor: crosshair !important;
+}
+
+.closure-handle-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 3.5px solid #dc2626;
+  box-shadow: 0 1px 5px rgba(15, 23, 42, 0.45);
+  cursor: grab;
+}
+
+.closure-handle-icon.is-active-seg {
+  border-color: #b91c1c;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.25), 0 1px 5px rgba(15, 23, 42, 0.45);
+}
+
 .layout.is-split .map-container {
   height: calc(100vh - 230px);
   min-height: 460px;

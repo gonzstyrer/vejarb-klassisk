@@ -7,18 +7,20 @@ import {
   parseDanishClosureText,
   resolveClosureWithOpenGeo,
   searchDanishAutocomplete,
-} from './dk-parser.js?v=20261230d';
+  findAnchorPairsFromPdfLabels,
+} from './dk-parser.js?v=20261230e';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261230b';
+} from './doc-extract.js?v=20261230e';
 import {
   computeHelmertTransform,
   planToLatLon,
   getPlanCornerLatLons,
+  selectBestAutoTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261230b';
+} from './geo-overlay.js?v=20261230e';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -55,10 +57,12 @@ const state = {
   plans: [],
   activePlanIdx: 0,
   isSplitCompare: false,
-  drawMode: 'closure', // 'closure' | 'detour'
-  closureRawPts: [], // user-clicked anchors [[lat, lon], ...]
-  closurePts: [], // road-snapped polyline [[lat, lon], ...]
-  extraClosureSegments: [],
+  drawMode: 'closure', // 'closure' | 'detour' | 'pan'
+  closureSegments: [], // [{ rawPts: [[lat,lon],...], snappedPts: [[lat,lon],...] }]
+  activeClosureSegIdx: 0,
+  closureRawPts: [], // synced mirror of closureSegments[0]
+  closurePts: [], // synced mirror of closureSegments[0]
+  extraClosureSegments: [], // synced mirror of closureSegments[1..]
   detourPts: [],
   lastParsed: null,
   lastResolved: null,
@@ -196,32 +200,115 @@ function setCenter(lat, lon, zoom = null) {
   else map.panTo([state.lat, state.lon]);
 }
 
+function syncLegacyClosureArrays() {
+  const valid = state.closureSegments.filter((s) => s && (s.rawPts.length > 0 || s.snappedPts.length > 0));
+  if (valid.length === 0) {
+    state.closureRawPts = [];
+    state.closurePts = [];
+    state.extraClosureSegments = [];
+    return;
+  }
+  state.closureRawPts = valid[0].rawPts || [];
+  state.closurePts = valid[0].snappedPts.length >= 2 ? valid[0].snappedPts : valid[0].rawPts || [];
+  state.extraClosureSegments = valid
+    .slice(1)
+    .map((s) => (s.snappedPts.length >= 2 ? s.snappedPts : s.rawPts))
+    .filter((pts) => pts.length >= 2);
+}
+
+function setClosureSegmentsFromPolylines(polylines) {
+  state.closureSegments = (polylines || [])
+    .filter((pts) => Array.isArray(pts) && pts.length >= 2)
+    .map((pts) => ({
+      rawPts: [pts[0], pts[pts.length - 1]],
+      snappedPts: pts,
+    }));
+  state.activeClosureSegIdx = Math.max(0, state.closureSegments.length - 1);
+  syncLegacyClosureArrays();
+}
+
+async function resnapClosureSegment(segIdx) {
+  const seg = state.closureSegments[segIdx];
+  if (!seg) return;
+  if (seg.rawPts.length >= 2 && $('chk-snap-road')?.checked) {
+    seg.snappedPts = await snapPointsToRoadOsrm(seg.rawPts, state.lastResolved?.primaryStreet || '');
+  } else {
+    seg.snappedPts = [...seg.rawPts];
+  }
+  syncLegacyClosureArrays();
+  redrawUserLines();
+}
+
 function redrawUserLines() {
   closureLayerGroup.clearLayers();
   detourLayerGroup.clearLayers();
+  syncLegacyClosureArrays();
 
-  const drawClosedPoly = (pts) => {
-    if (!Array.isArray(pts) || pts.length < 2) return;
-    // White casing + red dashed stripe (Danish road closure look)
-    L.polyline(pts, { color: '#ffffff', weight: 9, opacity: 0.92 }).addTo(closureLayerGroup);
-    L.polyline(pts, { color: '#dc2626', weight: 5, dashArray: '10, 8', opacity: 0.98 }).addTo(closureLayerGroup);
-    L.circleMarker(pts[0], { radius: 5, color: '#991b1b', fillColor: '#ffffff', fillOpacity: 1, weight: 2.5 }).addTo(closureLayerGroup);
-    L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#991b1b', fillColor: '#ffffff', fillOpacity: 1, weight: 2.5 }).addTo(closureLayerGroup);
-  };
+  let totalM = 0;
+  let completedCount = 0;
 
-  if (state.closurePts.length >= 2) {
-    drawClosedPoly(state.closurePts);
-  } else if (state.closureRawPts.length === 1) {
-    L.circleMarker(state.closureRawPts[0], { radius: 6, color: '#dc2626', fillColor: '#fecaca', fillOpacity: 0.9, weight: 2.5 }).addTo(closureLayerGroup);
-  }
-  for (const seg of state.extraClosureSegments) {
-    drawClosedPoly(seg);
-  }
+  state.closureSegments.forEach((seg, segIdx) => {
+    const linePts = seg.snappedPts.length >= 2 ? seg.snappedPts : seg.rawPts;
+    if (linePts.length >= 2) {
+      completedCount++;
+      totalM += polyLengthM(linePts, linePts[0][0]);
+      // White casing + red dashed stripe (Danish road closure look)
+      L.polyline(linePts, { color: '#ffffff', weight: 9, opacity: 0.92 }).addTo(closureLayerGroup);
+      L.polyline(linePts, { color: '#dc2626', weight: 5, dashArray: '10, 8', opacity: 0.98 }).addTo(closureLayerGroup);
+    }
+
+    // Draggable handles on every raw anchor point (drag to adjust + auto-snap to road, right-click to delete)
+    seg.rawPts.forEach((pt, ptIdx) => {
+      const isActiveSeg = segIdx === state.activeClosureSegIdx;
+      const icon = L.divIcon({
+        className: `closure-handle-icon${isActiveSeg ? ' is-active-seg' : ''}`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8],
+      });
+      const handle = L.marker(pt, {
+        draggable: true,
+        icon,
+        zIndexOffset: 600,
+        title: 'Træk for at flytte punkt (højreklik for at slette)',
+      }).addTo(closureLayerGroup);
+
+      handle.on('dragend', async () => {
+        const ll = handle.getLatLng();
+        seg.rawPts[ptIdx] = [Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))];
+        state.activeClosureSegIdx = segIdx;
+        setStatus('Finjusterer og snapper strækning til vejnettet (OSRM)...');
+        await resnapClosureSegment(segIdx);
+        const lenM = seg.snappedPts.length >= 2 ? Math.round(polyLengthM(seg.snappedPts, seg.snappedPts[0][0])) : 0;
+        setStatus(`Spærring opdateret (${lenM} m).`);
+      });
+
+      handle.on('contextmenu', async () => {
+        seg.rawPts.splice(ptIdx, 1);
+        if (seg.rawPts.length === 0) {
+          state.closureSegments.splice(segIdx, 1);
+          state.activeClosureSegIdx = Math.max(0, state.closureSegments.length - 1);
+          syncLegacyClosureArrays();
+          redrawUserLines();
+        } else {
+          await resnapClosureSegment(segIdx);
+        }
+        setStatus('Ankerpunkt fjernet.');
+      });
+    });
+  });
 
   if (state.detourPts.length >= 2) {
     L.polyline(state.detourPts, { color: '#f59e0b', weight: 4.5, dashArray: '7, 6', opacity: 0.95 }).addTo(detourLayerGroup);
   } else if (state.detourPts.length === 1) {
     L.circleMarker(state.detourPts[0], { radius: 5, color: '#d97706', fillColor: '#fef3c7', fillOpacity: 0.95, weight: 2 }).addTo(detourLayerGroup);
+  }
+
+  const helpEl = $('draw-help-text');
+  if (helpEl) {
+    helpEl.textContent =
+      completedCount > 0
+        ? `${completedCount} spærret strækning(er) (${Math.round(totalM)} m i alt) — træk i de røde prikker for at flytte ender, højreklik for at slette et punkt, eller klik "+ Ekstra spærring".`
+        : 'Tip: Klik start- og slutpunkt på kortet (eller direkte gennem et aktivt 2-punkts overlay). Træk i de røde prikker for at flytte ender.';
   }
 }
 
@@ -258,11 +345,24 @@ function setDrawMode(mode) {
   state.drawMode = mode;
   $('btn-mode-closure')?.classList.toggle('active', mode === 'closure');
   $('btn-mode-detour')?.classList.toggle('active', mode === 'detour');
+  $('btn-mode-pan')?.classList.toggle('active', mode === 'pan');
+  $('map')?.classList.toggle('is-drawing', mode === 'closure' || mode === 'detour');
 }
 setDrawMode('closure');
 
 $('btn-mode-closure')?.addEventListener('click', () => setDrawMode('closure'));
 $('btn-mode-detour')?.addEventListener('click', () => setDrawMode('detour'));
+$('btn-mode-pan')?.addEventListener('click', () => setDrawMode('pan'));
+
+$('btn-new-closure-seg')?.addEventListener('click', () => {
+  setDrawMode('closure');
+  const cur = state.closureSegments[state.activeClosureSegIdx];
+  if (!cur || cur.rawPts.length >= 2) {
+    state.closureSegments.push({ rawPts: [], snappedPts: [] });
+    state.activeClosureSegIdx = state.closureSegments.length - 1;
+  }
+  setStatus(`Klar til ekstra spærret strækning #${state.activeClosureSegIdx + 1} — klik start- og slutpunkt på kortet.`);
+});
 
 $('btn-undo-point')?.addEventListener('click', async () => {
   if (state.drawMode === 'detour') {
@@ -270,21 +370,27 @@ $('btn-undo-point')?.addEventListener('click', async () => {
     redrawUserLines();
     return;
   }
-  if (state.closureRawPts.length) {
-    state.closureRawPts.pop();
-    if (state.closureRawPts.length >= 2 && $('chk-snap-road')?.checked) {
-      state.closurePts = await snapPointsToRoadOsrm(state.closureRawPts, state.lastResolved?.primaryStreet || '');
-    } else {
-      state.closurePts = [...state.closureRawPts];
-    }
+  let idx = state.activeClosureSegIdx;
+  while (idx >= 0 && (!state.closureSegments[idx] || state.closureSegments[idx].rawPts.length === 0)) {
+    state.closureSegments.splice(idx, 1);
+    idx--;
+  }
+  if (idx < 0) return;
+  state.activeClosureSegIdx = idx;
+  state.closureSegments[idx].rawPts.pop();
+  if (state.closureSegments[idx].rawPts.length === 0) {
+    state.closureSegments.splice(idx, 1);
+    state.activeClosureSegIdx = Math.max(0, state.closureSegments.length - 1);
+    syncLegacyClosureArrays();
     redrawUserLines();
-  } else if (state.extraClosureSegments.length) {
-    state.extraClosureSegments.pop();
-    redrawUserLines();
+  } else {
+    await resnapClosureSegment(idx);
   }
 });
 
 $('btn-clear-lines')?.addEventListener('click', () => {
+  state.closureSegments = [];
+  state.activeClosureSegIdx = 0;
   state.closureRawPts = [];
   state.closurePts = [];
   state.extraClosureSegments = [];
@@ -306,6 +412,8 @@ map.on('click', async (e) => {
     return;
   }
 
+  if (state.drawMode === 'pan') return;
+
   if (state.drawMode === 'detour') {
     state.detourPts.push([lat, lon]);
     if (state.detourPts.length >= 2 && $('chk-snap-road')?.checked) {
@@ -315,24 +423,28 @@ map.on('click', async (e) => {
     return;
   }
 
-  state.closureRawPts.push([lat, lon]);
-  if (state.closureRawPts.length === 1) {
-    state.closurePts = [...state.closureRawPts];
-    setCenter(lat, lon);
+  if (!state.closureSegments.length || !state.closureSegments[state.activeClosureSegIdx]) {
+    state.closureSegments.push({ rawPts: [], snappedPts: [] });
+    state.activeClosureSegIdx = state.closureSegments.length - 1;
+  }
+  const seg = state.closureSegments[state.activeClosureSegIdx];
+  seg.rawPts.push([lat, lon]);
+
+  if (seg.rawPts.length === 1) {
+    seg.snappedPts = [...seg.rawPts];
+    if (state.closureSegments.length === 1) setCenter(lat, lon);
     redrawUserLines();
-    setStatus('Startpunkt sat — klik på spærringens slutpunkt på kortet.');
+    setStatus(`Startpunkt sat (strækning #${state.activeClosureSegIdx + 1}) — klik på spærringens slutpunkt på kortet.`);
   } else {
     if ($('chk-snap-road')?.checked) {
       setStatus('Snapper spærring til vejnettet (OSRM)...');
-      state.closurePts = await snapPointsToRoadOsrm(state.closureRawPts, state.lastResolved?.primaryStreet || '');
-    } else {
-      state.closurePts = [...state.closureRawPts];
     }
-    const lenM = Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]));
-    const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
-    if (mid) setCenter(mid[0], mid[1]);
-    redrawUserLines();
-    setStatus(`Spærret strækning opdateret (${lenM} m). Klik "Tjek berørte busruter" for at tjekke Ruteplan.`);
+    await resnapClosureSegment(state.activeClosureSegIdx);
+    const pts = seg.snappedPts.length >= 2 ? seg.snappedPts : seg.rawPts;
+    const lenM = Math.round(polyLengthM(pts, pts[0][0]));
+    const mid = pts[Math.floor(pts.length / 2)];
+    if (mid && state.closureSegments.length === 1) setCenter(mid[0], mid[1]);
+    setStatus(`Spærret strækning #${state.activeClosureSegIdx + 1} tegnet (${lenM} m). Træk i prikkerne, klik "+ Ekstra spærring", eller tjek busruter.`);
   }
 });
 
@@ -763,17 +875,17 @@ function handleCalibrationMapClick(lat, lon) {
       setStatus('De to kalibreringspunkter lå for tæt på hinanden — prøv igen med to punkter længere fra hinanden.', true);
       return;
     }
-    activatePlanOverlay(tf, '2-punkts kalibrering');
+    activatePlanOverlay(tf, '2-punkts kalibrering', { autoProjectCv: true });
   }
 }
 
-function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering') {
+function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering', { autoProjectCv = false } = {}) {
   const active = state.plans[state.activePlanIdx];
   if (!active || !transform) return;
   removePlanOverlay();
 
   const img = new Image();
-  img.onload = () => {
+  img.onload = async () => {
     state.overlayTransform = transform;
     active.overlayTransform = transform;
     state.overlayLayer = createRotatedPlanLeafletLayer(L, img, transform, { opacity: state.overlayOpacity }).addTo(map);
@@ -798,10 +910,18 @@ function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering') {
     const hasCv = Boolean(active.cvResult?.redSegments?.length || active.cvResult?.o45Candidates?.length >= 2);
     projBtn?.classList.toggle('hidden', !hasCv);
 
+    // Ensure drawing mode is ready right away for click-through drawing on the overlay
+    setDrawMode('closure');
+
+    if (autoProjectCv && hasCv && state.closureSegments.length === 0) {
+      await projectDetectedCvToMap();
+      return;
+    }
+
     setStatus(
       hasCv
-        ? `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik "Overfør fundne røde linjer til vejen" eller klik direkte på kortet.`
-        : `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik nu direkte oven på overlayet for at sætte start- og slutpunkt.`
+        ? `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik "Overfør fundne røde linjer til vejen" eller klik direkte oven på overlayet.`
+        : `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik nu direkte oven på overlayet for at tegne start- og slutpunkt langs den spærrede vej.`
     );
   };
   img.src = active.previewDataUrl;
@@ -869,14 +989,12 @@ async function projectDetectedCvToMap() {
     return;
   }
 
-  state.closurePts = projectedSegs[0];
-  state.closureRawPts = [projectedSegs[0][0], projectedSegs[0][projectedSegs[0].length - 1]];
-  state.extraClosureSegments = projectedSegs.slice(1);
+  setClosureSegmentsFromPolylines(projectedSegs);
   const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
   if (mid) setCenter(mid[0], mid[1]);
   redrawUserLines();
   const lenM = Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]));
-  setStatus(`Overførte ${projectedSegs.length} spærret strækning(er) (${lenM} m) fra skilteplanen og snappede til vejnettet.`);
+  setStatus(`Overførte ${projectedSegs.length} spærret strækning(er) (${lenM} m) fra skilteplanen og snappede til vejnettet — træk i de røde prikker for at finjustere.`);
 }
 
 // --- File Upload & PDF/Image Loading ---
@@ -1204,28 +1322,15 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
     });
     state.lastResolved = resolved;
 
-    // Step E: Apply geographic result (GeoPDF > DAWA/Overpass endpoints > DAWA center)
-    if (active?.geoPdf?.isGeoPdf && active.geoPdf.corners.length >= 2 && active.geoPdf.lpts.length >= 2) {
-      const gTf = computeHelmertTransform(
-        active.geoPdf.lpts[0],
-        active.geoPdf.lpts[2] || active.geoPdf.lpts[1],
-        active.geoPdf.corners[0],
-        active.geoPdf.corners[2] || active.geoPdf.corners[1]
-      );
-      if (gTf) {
-        activatePlanOverlay(gTf, 'Automatisk GeoPDF');
-      }
-    }
-
+    // Step E: Apply geographic result (GeoPDF > text/junction endpoints > automatic PDF map-label georeference > center)
+    let autoOverlayLabel = '';
     if (resolved.endpoints.length >= 2) {
-      state.closureRawPts = resolved.endpoints;
-      if ($('chk-snap-road')?.checked) {
+      let snapped = [...resolved.endpoints];
+      if ($('chk-snap-road')?.checked && resolved.endpoints.length === 2) {
         setStatus('Snapper spærret strækning til vejnettet (OSRM)...');
-        state.closurePts = await snapPointsToRoadOsrm(resolved.endpoints, resolved.primaryStreet);
-      } else {
-        state.closurePts = [...resolved.endpoints];
+        snapped = await snapPointsToRoadOsrm(resolved.endpoints, resolved.primaryStreet);
       }
-      state.extraClosureSegments = [];
+      setClosureSegmentsFromPolylines([snapped]);
       redrawUserLines();
       map.fitBounds(L.latLngBounds(state.closurePts), { padding: [55, 55], maxZoom: 16 });
       const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
@@ -1235,7 +1340,35 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
       setCenter(resolved.center.lat, resolved.center.lon, zoom);
     }
 
-    renderAnalysisBox(parsed, resolved, active, ocrMeta);
+    if (active?.geoPdf?.isGeoPdf && active.geoPdf.corners.length >= 2 && active.geoPdf.lpts.length >= 2) {
+      const gTf = computeHelmertTransform(
+        active.geoPdf.lpts[0],
+        active.geoPdf.lpts[2] || active.geoPdf.lpts[1],
+        active.geoPdf.corners[0],
+        active.geoPdf.corners[2] || active.geoPdf.corners[1]
+      );
+      if (gTf) {
+        autoOverlayLabel = 'Automatisk GeoPDF';
+        activatePlanOverlay(gTf, autoOverlayLabel, { autoProjectCv: true });
+      }
+    } else if (active?.textInfo?.mapLabels?.length >= 2 && resolved.center) {
+      setStatus('Prøver automatisk kort-georeferering ud fra by- og vejnavne på PDF-kortet...');
+      try {
+        const matched = await findAnchorPairsFromPdfLabels(active.textInfo.mapLabels, resolved.center, {
+          municipality: resolved.municipality,
+          postcode: resolved.postcode,
+        });
+        const autoTf = selectBestAutoTransform(matched);
+        if (autoTf) {
+          autoOverlayLabel = `Automatisk kortmatch (${autoTf.matchedPair.join(' + ')})`;
+          activatePlanOverlay(autoTf, autoOverlayLabel, {
+            autoProjectCv: autoTf.verifiedInliers >= 1 && state.closureSegments.length === 0,
+          });
+        }
+      } catch {}
+    }
+
+    renderAnalysisBox(parsed, resolved, active, ocrMeta, autoOverlayLabel);
 
     const lenNote =
       state.closurePts.length >= 2
@@ -1249,7 +1382,7 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
   }
 }
 
-function renderAnalysisBox(parsed, resolved, active, ocrMeta) {
+function renderAnalysisBox(parsed, resolved, active, ocrMeta, autoOverlayLabel = '') {
   const box = $('analysis-box');
   if (!box) return;
   const badge =
@@ -1264,9 +1397,11 @@ function renderAnalysisBox(parsed, resolved, active, ocrMeta) {
   const ocrLine = ocrMeta
     ? `<p><strong>Lokal dansk OCR (Tesseract):</strong> sikkerhed ${ocrMeta.confidence} %${ocrMeta.rotationDeg ? ` (roteret ${ocrMeta.rotationDeg}°)` : ''}</p>`
     : '';
-  const geoPdfLine = active?.geoPdf?.isGeoPdf
-    ? `<p><strong>GeoPDF fundet:</strong> Indlejret georeferering anvendt automatisk</p>`
-    : '';
+  const geoPdfLine = autoOverlayLabel
+    ? `<p><strong>Automatisk kort-overlay:</strong> ${escapeHtml(autoOverlayLabel)}</p>`
+    : active?.geoPdf?.isGeoPdf
+      ? `<p><strong>GeoPDF fundet:</strong> Indlejret georeferering anvendt automatisk</p>`
+      : '';
   const betweenLine = parsed.betweenStreets
     ? `<p><strong>Strækning:</strong> ${escapeHtml(parsed.betweenStreets.mainStreet || resolved.primaryStreet)} mellem ${escapeHtml(parsed.betweenStreets.fromStreet)} og ${escapeHtml(parsed.betweenStreets.toStreet)}</p>`
     : parsed.houseNumberRange

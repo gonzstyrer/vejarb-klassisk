@@ -20,6 +20,7 @@ import {
   planToLatLon,
   latLonToPlan,
   getPlanCornerLatLons,
+  selectBestAutoTransform,
 } from '../geo-overlay.js';
 import {
   rgbToHsv,
@@ -160,6 +161,11 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.equal(pMuni.municipality, 'Morsø Kommune', 'Skal udtrække kommune også i STORE BOGSTAVER');
   assert.equal(pMuni.postcode, '', 'Kommunalt vejnummer "4910 HOVEDVEJ" må ikke fejlfortolkes som postnummer');
   assert.ok(pMuni.streetCandidates.includes('Lyngbro') && pMuni.streetCandidates.includes('Vildsundvej'));
+  const pCadJunc = parseDanishClosureText('MORSØ KOMMUNE\nLyngbro Vildsundvej/ Krydsetved delvist spærret');
+  assert.ok(
+    pCadJunc.junctions.some(([a, b]) => (a === 'Lyngbro' && b === 'Vildsundvej') || (a === 'Vildsundvej' && b === 'Lyngbro')),
+    'Skal fange skrå CAD-krydstekst som "Lyngbro Vildsundvej/"'
+  );
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
 });
 
@@ -192,6 +198,21 @@ await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 
   const corners = getPlanCornerLatLons(tf90, 1, 1);
   assert.ok(corners?.topLeft && corners?.bottomRight);
   assert.equal(computeHelmertTransform({ x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }, gA, gB), null);
+
+  // Case 4: selectBestAutoTransform verifies consistent 3rd point and rejects inconsistent garbage
+  const gC = mercatorToLatLon(centerM.x, centerM.y);
+  const autoGood = selectBestAutoTransform([
+    { text: 'By A', planPt: { x: 0.1, y: 0.2 }, geoPt: gA, isPlace: true },
+    { text: 'By B', planPt: { x: 0.9, y: 0.8 }, geoPt: gB, isPlace: true },
+    { text: 'By C', planPt: { x: 0.5, y: 0.5 }, geoPt: gC, isPlace: true },
+  ]);
+  assert.ok(autoGood && autoGood.verifiedInliers >= 1, 'Skal bekræfte konsistent 3-punkts auto-georeferering');
+  const autoBad = selectBestAutoTransform([
+    { text: 'By A', planPt: { x: 0.1, y: 0.2 }, geoPt: gA, isPlace: true },
+    { text: 'By B', planPt: { x: 0.9, y: 0.8 }, geoPt: gB, isPlace: true },
+    { text: 'Forkert', planPt: { x: 0.5, y: 0.5 }, geoPt: { lat: 55.67, lon: 12.56 }, isPlace: true },
+  ]);
+  assert.equal(autoBad, null, 'Inkonsekvent 3. kontrolpunkt skal afvises');
 });
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {
@@ -305,6 +326,8 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     'btn-analyze-classic',
     'btn-force-ocr',
     'btn-start-calibrate',
+    'btn-new-closure-seg',
+    'btn-mode-pan',
     'btn-plan-rotate',
     'overlay-opacity',
     'btn-project-cv',

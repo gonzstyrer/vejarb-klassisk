@@ -11,7 +11,7 @@
       integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261230b" />
+    <link rel="stylesheet" href="styles.css?v=20261230c" />
   </head>
   <body>
     <header class="topbar">
@@ -193,7 +193,11 @@
 
           <div class="draw-tools">
             <button id="btn-mode-closure" class="btn btn-small btn-secondary" type="button">🚧 Tegn spærret vej</button>
+            <button id="btn-new-closure-seg" class="btn btn-small btn-secondary" type="button" title="Start en ny separat spærret strækning (fx sidevej eller 2. deletape)">
+              + Ekstra spærring
+            </button>
             <button id="btn-mode-detour" class="btn btn-small btn-secondary" type="button">🔀 Tegn omkørsel</button>
+            <button id="btn-mode-pan" class="btn btn-small btn-secondary" type="button" title="Slå tegning fra for kun at panorere/klikke">✋ Panorér</button>
             <button id="btn-undo-point" class="btn btn-small btn-ghost" type="button">↩ Fortryd</button>
             <button id="btn-clear-lines" class="btn btn-small btn-ghost" type="button">🗑 Ryd linjer</button>
           </div>
@@ -202,7 +206,7 @@
             <span>Snap automatisk til vejforløb (OSRM)</span>
           </label>
           <p class="muted tiny-help" id="draw-help-text">
-            Tip: Klik på kortet (eller direkte gennem et aktivt 2-punkts overlay) for at sætte start- og slutpunkt for spærringen.
+            Tip: Klik start- og slutpunkt på kortet (eller direkte gennem et aktivt 2-punkts overlay). Træk i de røde prikker for at flytte ender (højreklik for at slette et punkt).
           </p>
         </div>
 
@@ -301,6 +305,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20261230d"></script>
+    <script type="module" src="app.js?v=20261230e"></script>
   </body>
 </html>

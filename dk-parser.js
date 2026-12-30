@@ -357,6 +357,21 @@ export function parseDanishClosureText(rawText, fileName = '') {
     junctions.push([a, b]);
   }
 
+  // Also catch rotated CAD junction text like "Lyngbro Vildsundvej/ Krydsetved" where slash sits right after one road
+  const cadSlashRe = new RegExp(
+    `(${STREET_WORD_RE.source})\\s+(${STREET_WORD_RE.source})\\s*\\/|\\b(${STREET_WORD_RE.source})\\s*\\/\\s*(${STREET_WORD_RE.source})`,
+    'gi'
+  );
+  for (const cm of filtered.matchAll(cadSlashRe)) {
+    const a = normalizeStreetToken(cm[1] || cm[5] || '');
+    const b = normalizeStreetToken(cm[3] || cm[7] || '');
+    if (!a || !b || isLikelyNoiseStreet(a) || isLikelyNoiseStreet(b)) continue;
+    if (a.toLowerCase() === b.toLowerCase()) continue;
+    if (!junctions.some(([x, y]) => (x.toLowerCase() === a.toLowerCase() && y.toLowerCase() === b.toLowerCase()) || (x.toLowerCase() === b.toLowerCase() && y.toLowerCase() === a.toLowerCase()))) {
+      junctions.unshift([a, b]);
+    }
+  }
+
   const counts = new Map();
   const addStreet = (name, weight = 1) => {
     const norm = normalizeStreetToken(name);
@@ -703,7 +718,13 @@ out body geom;`;
   if (shared.length) {
     const avgLat = shared.reduce((s, p) => s + p.lat, 0) / shared.length;
     const avgLon = shared.reduce((s, p) => s + p.lon, 0) / shared.length;
-    return { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)), label: `${a} & ${b}` };
+    const crossSegment = buildCrossSegmentAroundPoint({ lat: avgLat, lon: avgLon }, waysA);
+    return {
+      lat: Number(avgLat.toFixed(6)),
+      lon: Number(avgLon.toFixed(6)),
+      label: `${a} & ${b}`,
+      crossSegment,
+    };
   }
 
   let bestPair = null;
@@ -722,9 +743,134 @@ out body geom;`;
     }
   }
   if (bestPair && bestD <= 45) {
-    return { lat: Number(bestPair.lat.toFixed(6)), lon: Number(bestPair.lon.toFixed(6)), label: `${a} & ${b}` };
+    const crossSegment = buildCrossSegmentAroundPoint(bestPair, waysA);
+    return {
+      lat: Number(bestPair.lat.toFixed(6)),
+      lon: Number(bestPair.lon.toFixed(6)),
+      label: `${a} & ${b}`,
+      crossSegment,
+    };
   }
   return null;
+}
+
+// Build a ~60 m road-following segment centered on an intersection point along one of the OSM ways
+function buildCrossSegmentAroundPoint(pt, ways, halfSpanM = 35) {
+  if (!pt || !Array.isArray(ways) || !ways.length) return null;
+  let bestWay = null;
+  let bestIdx = -1;
+  let bestD = Infinity;
+  for (const w of ways) {
+    const g = w.geometry || [];
+    for (let i = 0; i < g.length; i++) {
+      const d = distMetersSimple(pt, g[i]);
+      if (d < bestD) {
+        bestD = d;
+        bestWay = g;
+        bestIdx = i;
+      }
+    }
+  }
+  if (!bestWay || bestWay.length < 2 || bestD > 55) return null;
+  const pickAt = (dir) => {
+    let acc = 0;
+    let prev = bestWay[bestIdx];
+    for (let i = bestIdx + dir; i >= 0 && i < bestWay.length; i += dir) {
+      const cur = bestWay[i];
+      const step = distMetersSimple(prev, cur);
+      if (acc + step >= halfSpanM && step > 0.5) {
+        const t = (halfSpanM - acc) / step;
+        return [
+          Number((prev.lat + (cur.lat - prev.lat) * t).toFixed(6)),
+          Number((prev.lon + (cur.lon - prev.lon) * t).toFixed(6)),
+        ];
+      }
+      acc += step;
+      prev = cur;
+    }
+    return [Number(prev.lat.toFixed(6)), Number(prev.lon.toFixed(6))];
+  };
+  const pBack = pickAt(-1);
+  const pFwd = pickAt(1);
+  const span = distMetersSimple({ lat: pBack[0], lon: pBack[1] }, { lat: pFwd[0], lon: pFwd[1] });
+  if (span < 12) return null;
+  return [pBack, [Number(pt.lat.toFixed(6)), Number(pt.lon.toFixed(6))], pFwd];
+}
+
+// Auto-georeference a PDF map using 2+ distinct map text labels (towns/villages/streets with known (nx,ny) on page)
+// verified against a 3rd label when available so misaligned overlays are rejected!
+export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { municipality = '', postcode = '' } = {}) {
+  if (!Array.isArray(mapLabels) || mapLabels.length < 2 || !anchorCenter) return [];
+  const skipRe =
+    /^(?:stk|skt|noter|signatur|eksist|nyt|flyttet|rampe|omkørsel|arbejdsområde|kommune|dato|proj|tegnet|kontrol|godk|rev|afmærkning|delvist|spærret|arbejdskørsel|tilladt|blind|vej|uge|kl|dd)$/i;
+
+  // Deduplicate and pick clean geographic label candidates inside the map area (avoid legend on far right nx > 0.78)
+  const seen = new Set();
+  const candidates = [];
+  for (const lb of mapLabels) {
+    const txt = String(lb?.text || '').replace(/\s+/g, ' ').trim();
+    if (txt.length < 4 || txt.length > 32) continue;
+    if (lb.nx > 0.76 || lb.ny > 0.86) continue;
+    if (/\d/.test(txt) || /[/:=()]/.test(txt)) continue;
+    if (!/^[A-ZÆØÅ]/.test(txt)) continue;
+    const first = txt.split(/\s+/)[0];
+    if (skipRe.test(first) || skipRe.test(txt)) continue;
+    const key = txt.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({ text: txt, nx: lb.nx, ny: lb.ny });
+  }
+  if (candidates.length < 2) return [];
+
+  // Prefer non-street place names (towns/villages like "Øster Jølby", "Erslev") first because they are point-like,
+  // followed by street labels spatially well separated on the page
+  const placeFirst = [...candidates].sort((a, b) => {
+    const aRoad = STRICT_ROAD_SUFFIX_RE.test(a.text) ? 1 : 0;
+    const bRoad = STRICT_ROAD_SUFFIX_RE.test(b.text) ? 1 : 0;
+    return aRoad - bRoad;
+  });
+
+  // Pick up to 6 well-separated candidates on the PDF page
+  const picked = [];
+  for (const c of placeFirst) {
+    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.12)) {
+      picked.push(c);
+      if (picked.length >= 6) break;
+    }
+  }
+  if (picked.length < 2) return [];
+
+  const matched = [];
+  const ctx = postcode || municipality || 'Danmark';
+  await Promise.all(
+    picked.map(async (c) => {
+      const hits = await photonSearchDk(`${c.text} ${ctx}`, 5);
+      // Keep only hits within 16 km of the verified anchorCenter and matching the label name closely
+      const cLow = c.text.toLowerCase();
+      const close = hits
+        .filter((h) => {
+          const d = distMetersSimple(h, anchorCenter);
+          const nm = String(h.name || '').toLowerCase();
+          return d <= 16000 && (nm === cLow || nm.includes(cLow) || cLow.includes(nm));
+        })
+        .sort((a, b) => {
+          // Prefer point-like settlements (village/hamlet/town/suburb) over long roads
+          const aPlace = /village|hamlet|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
+          const bPlace = /village|hamlet|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
+          return aPlace - bPlace || distMetersSimple(a, anchorCenter) - distMetersSimple(b, anchorCenter);
+        });
+      if (close.length) {
+        matched.push({
+          text: c.text,
+          planPt: { x: c.nx, y: c.ny },
+          geoPt: { lat: close[0].lat, lon: close[0].lon },
+          isPlace: /village|hamlet|town|suburb|city|locality/i.test(close[0].type),
+        });
+      }
+    })
+  );
+
+  return matched;
 }
 
 // --- Full deterministic location resolution pipeline (zero AI, zero paid keys, zero 401 DAWA) ---
@@ -856,27 +1002,39 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     }
   }
 
-  // Strategy 4: Explicit street intersection (e.g. "Kirkegade / Egevej")
+  // Strategy 4: Explicit street intersection (e.g. "Kirkegade / Egevej" or "Lyngbro / Vildsundvej")
   if (parsed.junctions?.length) {
     const [nameA, nameB] = parsed.junctions[0];
     report(`Finder krydset ${nameA} & ${nameB} i OpenStreetMap...`);
-    const anchor = await lookupStreetDisambiguated(nameA, [nameB, ...parsed.streetCandidates], {
-      postcode,
-      city,
-      municipality,
-      muniAnchor,
-      rawText,
-    });
+    const anchor =
+      (await lookupStreetDisambiguated(nameA, [nameB, ...parsed.streetCandidates], {
+        postcode,
+        city,
+        municipality,
+        muniAnchor,
+        rawText,
+      })) ||
+      (await lookupStreetDisambiguated(nameB, [nameA, ...parsed.streetCandidates], {
+        postcode,
+        city,
+        municipality,
+        muniAnchor,
+        rawText,
+      })) ||
+      muniAnchor;
     if (anchor) {
-      const j = await findOsmIntersection(nameA, nameB, anchor.lat, anchor.lon, 8000);
+      const j = await findOsmIntersection(nameA, nameB, anchor.lat, anchor.lon, 14000);
       if (j) {
         result.method = 'OpenStreetMap vejkryds';
-        result.confidence = 'medium';
-        result.primaryStreet = anchor.name || nameA;
+        result.confidence = 'high';
+        result.primaryStreet = `${nameA} / ${nameB}`;
         result.postcode = anchor.postcode || postcode;
         result.city = anchor.city || city;
         result.center = { lat: j.lat, lon: j.lon };
         result.labels = [j.label];
+        if (Array.isArray(j.crossSegment) && j.crossSegment.length >= 2) {
+          result.endpoints = j.crossSegment;
+        }
         return result;
       }
     }
