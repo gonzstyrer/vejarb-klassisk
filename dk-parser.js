@@ -239,12 +239,20 @@ function normalizeStreetToken(s) {
 function isLikelyNoiseStreet(name) {
   const clean = normalizeStreetToken(name).toLowerCase().replace(/\s+/g, '');
   if (clean.length < 4) return true;
-  if (NOISE_STREET_WORDS.has(clean)) return true;
+  if (NOISE_STREET_WORDS.has(clean) || clean.includes('geodanmark')) return true;
   if (/^(?:skilteplan|afmærkning|spærring|omkørsel|arbejdsområde|vejarbejde|etape|bilag|tegning)/i.test(clean)) {
     return true;
   }
   // Reject non-proper lowercase matches when scanning case-insensitively
   return false;
+}
+
+// Repair common Tesseract Danish OCR corruptions of trailing "-vej" ("ve;", "ve)", "ve:", "ve,", "ve]")
+export function fixDanishOcrRoadTypos(text) {
+  return String(text || '').replace(
+    /([A-Za-zÆØÅæøå]{3,})(ve)[;:)\]!,](?![A-Za-zÆØÅæøå])/gi,
+    (_, stem, ve) => `${stem}${ve}${ve === 'VE' ? 'J' : 'j'}`
+  );
 }
 
 function stripContractorLines(text) {
@@ -332,7 +340,7 @@ function extractFileNameHints(fileName) {
 }
 
 export function parseDanishClosureText(rawText, fileName = '') {
-  const original = String(rawText || '').trim();
+  const original = fixDanishOcrRoadTypos(String(rawText || '').trim());
   const filtered = stripContractorLines(original);
   const fnHints = extractFileNameHints(fileName);
 
@@ -1237,7 +1245,7 @@ export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radi
   return best;
 }
 
-export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, radiusM = 6000) {
+export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, radiusM = 6000, { skipOverpass = false } = {}) {
   const a = normalizeStreetToken(streetA);
   const b = normalizeStreetToken(streetB);
   if (!a || !b || !Number.isFinite(nearLat) || !Number.isFinite(nearLon)) return null;
@@ -1267,6 +1275,7 @@ export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, ra
       }
     }
   }
+  if (skipOverpass) return null;
 
   const q = `[out:json][timeout:8];
 (
@@ -1667,6 +1676,56 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       rawText,
     });
     if (sc) {
+      // Check if any secondary road from the plan/OCR actually intersects primaryStreet nearby:
+      // on long rural roads (3-15 km), Nominatim's road midpoint is often kilometers away from the closure,
+      // while a crossing side-road shown on the map pins the exact junction!
+      const mainRoadName = sc.name || primaryStreet;
+      const mainLow = mainRoadName.toLowerCase();
+      const detourSet = new Set((parsed.detourStreets || []).map((s) => s.toLowerCase()));
+      const crossCands = (parsed.streetCandidates || [])
+        .filter((s) => s && s.length >= 6 && STRICT_ROAD_SUFFIX_RE.test(s) && s.toLowerCase() !== mainLow && !detourSet.has(s.toLowerCase()))
+        .slice(0, 3);
+      const crossHits = [];
+      for (const other of crossCands) {
+        const j = await findOsmIntersection(mainRoadName, other, sc.lat, sc.lon, 7000, { skipOverpass: true });
+        if (j) crossHits.push(j);
+        if (crossHits.length >= 2) break;
+      }
+      if (crossHits.length >= 2) {
+        const spanM = distMetersSimple(crossHits[0], crossHits[1]);
+        if (spanM >= 40 && spanM <= 4500) {
+          result.method = 'OpenStreetMap kort-tværveje';
+          result.confidence = 'high';
+          result.primaryStreet = mainRoadName;
+          result.postcode = sc.postcode || postcode;
+          result.city = sc.city || city;
+          result.endpoints = [
+            [crossHits[0].lat, crossHits[0].lon],
+            [crossHits[1].lat, crossHits[1].lon],
+          ];
+          result.center = {
+            lat: Number(((crossHits[0].lat + crossHits[1].lat) / 2).toFixed(6)),
+            lon: Number(((crossHits[0].lon + crossHits[1].lon) / 2).toFixed(6)),
+          };
+          result.labels = [crossHits[0].label, crossHits[1].label];
+          return result;
+        }
+      }
+      if (crossHits.length >= 1) {
+        const h = crossHits[0];
+        result.method = 'OpenStreetMap kort-vejkryds';
+        result.confidence = 'medium';
+        result.primaryStreet = mainRoadName;
+        result.postcode = sc.postcode || postcode;
+        result.city = sc.city || city;
+        result.center = { lat: h.lat, lon: h.lon };
+        result.labels = [h.label];
+        if (Array.isArray(h.crossSegment) && h.crossSegment.length >= 2) {
+          result.endpoints = h.crossSegment;
+        }
+        return result;
+      }
+
       result.method =
         municipality || parsed.streetCandidates.length >= 2
           ? 'OpenStreetMap vejopslag (kommune/multi-vej match)'

@@ -11,6 +11,7 @@ import {
   extractCoordsFromText,
   extractMentionedDistanceMeters,
   parseDanishClosureText,
+  fixDanishOcrRoadTypos,
   snapCoordToNamedRoadOsm,
   findOsmIntersection,
   setGeoCacheHooks,
@@ -182,6 +183,7 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.equal(pPermit.city, 'Hadsund', 'Filnavnets by (Hadsund) skal overtrumfe rådhusets brevhoved-by');
   assert.equal(pPermit.postcode, '', 'Rådhusets modstridende brevhoved-postnummer (9510 Arden) skal kasseres');
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
+  assert.equal(fixDanishOcrRoadTypos('Svoldrupve; og JORDMODERVE; ved Riseve)'), 'Svoldrupvej og JORDMODERVEJ ved Risevej');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {
