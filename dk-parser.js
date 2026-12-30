@@ -878,6 +878,230 @@ function escapeOverpassRegex(s) {
   return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+async function fetchOverpassCached(query) {
+  const cacheKey = `overpass:${query}`;
+  if (geoCache.has(cacheKey)) return geoCache.get(cacheKey);
+  if (externalGeoCacheHooks?.get) {
+    const ext = externalGeoCacheHooks.get(cacheKey);
+    if (ext !== undefined) {
+      geoCache.set(cacheKey, ext);
+      return ext;
+    }
+  }
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+  for (const ep of endpoints) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 9000);
+      const resp = await fetch(ep, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: ctrl.signal,
+      });
+      clearTimeout(t);
+      if (resp.ok) {
+        const data = await resp.json();
+        geoCache.set(cacheKey, data);
+        if (externalGeoCacheHooks?.set) externalGeoCacheHooks.set(cacheKey, data);
+        return data;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function extractPolylinesFromGeoJson(geojson) {
+  if (!geojson || !geojson.type || !Array.isArray(geojson.coordinates)) return [];
+  const toPts = (arr) =>
+    arr
+      .filter((c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(Number(c[0])) && Number.isFinite(Number(c[1])))
+      .map((c) => ({ lat: Number(c[1]), lon: Number(c[0]) }));
+  if (geojson.type === 'LineString') {
+    const pts = toPts(geojson.coordinates);
+    return pts.length >= 2 ? [pts] : [];
+  }
+  if (geojson.type === 'MultiLineString') {
+    return geojson.coordinates.map(toPts).filter((p) => p.length >= 2);
+  }
+  if (geojson.type === 'Polygon' && Array.isArray(geojson.coordinates[0])) {
+    const pts = toPts(geojson.coordinates[0]);
+    return pts.length >= 2 ? [pts] : [];
+  }
+  return [];
+}
+
+function projectPointToSegmentMeters(pt, a, b) {
+  const cosLat = Math.cos((pt.lat * Math.PI) / 180);
+  const ax = (a.lon - pt.lon) * 111320 * cosLat;
+  const ay = (a.lat - pt.lat) * 111320;
+  const bx = (b.lon - pt.lon) * 111320 * cosLat;
+  const by = (b.lat - pt.lat) * 111320;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 1e-6 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+  const proj = {
+    lat: Number((a.lat + (b.lat - a.lat) * t).toFixed(6)),
+    lon: Number((a.lon + (b.lon - a.lon) * t).toFixed(6)),
+  };
+  const distM = Math.hypot(ax + t * dx, ay + t * dy);
+  return { proj, distM, t };
+}
+
+function closestPointOnPolylines(pt, polylines) {
+  let best = null;
+  for (const poly of polylines) {
+    for (let i = 0; i < poly.length - 1; i++) {
+      const res = projectPointToSegmentMeters(pt, poly[i], poly[i + 1]);
+      if (!best || res.distM < best.distM) {
+        best = { ...res, poly, segIdx: i };
+      }
+    }
+  }
+  return best;
+}
+
+function buildSegmentFromProjection(hit, halfSpanM = 40) {
+  if (!hit || !hit.poly || hit.poly.length < 2) return null;
+  const { poly, segIdx, proj } = hit;
+
+  const walkBack = () => {
+    const pts = [];
+    let acc = 0;
+    let prev = proj;
+    for (let i = segIdx; i >= 0; i--) {
+      const cur = poly[i];
+      const step = distMetersSimple(prev, cur);
+      if (acc + step >= halfSpanM && step > 0.5) {
+        const frac = (halfSpanM - acc) / step;
+        pts.push([
+          Number((prev.lat + (cur.lat - prev.lat) * frac).toFixed(6)),
+          Number((prev.lon + (cur.lon - prev.lon) * frac).toFixed(6)),
+        ]);
+        return pts.reverse();
+      }
+      pts.push([Number(cur.lat.toFixed(6)), Number(cur.lon.toFixed(6))]);
+      acc += step;
+      prev = cur;
+    }
+    return pts.reverse();
+  };
+
+  const walkFwd = () => {
+    const pts = [];
+    let acc = 0;
+    let prev = proj;
+    for (let i = segIdx + 1; i < poly.length; i++) {
+      const cur = poly[i];
+      const step = distMetersSimple(prev, cur);
+      if (acc + step >= halfSpanM && step > 0.5) {
+        const frac = (halfSpanM - acc) / step;
+        pts.push([
+          Number((prev.lat + (cur.lat - prev.lat) * frac).toFixed(6)),
+          Number((prev.lon + (cur.lon - prev.lon) * frac).toFixed(6)),
+        ]);
+        return pts;
+      }
+      pts.push([Number(cur.lat.toFixed(6)), Number(cur.lon.toFixed(6))]);
+      acc += step;
+      prev = cur;
+    }
+    return pts;
+  };
+
+  const back = walkBack();
+  const fwd = walkFwd();
+  const full = [...back, [proj.lat, proj.lon], ...fwd];
+  if (full.length < 2) return null;
+  const first = full[0];
+  const last = full[full.length - 1];
+  const span = distMetersSimple({ lat: first[0], lon: first[1] }, { lat: last[0], lon: last[1] });
+  return span >= 10 ? full : null;
+}
+
+async function nominatimRoadGeometriesNear(streetName, coord, radiusM = 450) {
+  const st = normalizeStreetToken(streetName);
+  if (!st || !coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) return [];
+  const dLat = radiusM / 111320;
+  const dLon = radiusM / (111320 * Math.max(0.2, Math.cos((coord.lat * Math.PI) / 180)));
+  const viewbox = [
+    (coord.lon - dLon).toFixed(5),
+    (coord.lat + dLat).toFixed(5),
+    (coord.lon + dLon).toFixed(5),
+    (coord.lat - dLat).toFixed(5),
+  ].join(',');
+
+  const queryOnce = async (qStr) => {
+    const params = new URLSearchParams({
+      format: 'jsonv2',
+      countrycodes: 'dk',
+      addressdetails: '1',
+      polygon_geojson: '1',
+      bounded: '1',
+      limit: '8',
+      viewbox,
+      q: qStr,
+    });
+    const data = await fetchJsonSafe(`${NOMINATIM_BASE}?${params.toString()}`);
+    if (!Array.isArray(data)) return [];
+    const qLow = qStr.toLowerCase();
+    const out = [];
+    for (const it of data) {
+      const roadName = String(it.address?.road || it.name || '').trim();
+      const rLow = roadName.toLowerCase();
+      if (!roadName || (rLow !== qLow && !rLow.includes(qLow) && !qLow.includes(rLow))) continue;
+      const polylines = extractPolylinesFromGeoJson(it.geojson);
+      if (polylines.length) {
+        out.push({ name: roadName, polylines });
+      }
+    }
+    return out;
+  };
+
+  let hits = await queryOnce(st);
+  if (!hits.length) {
+    const alt = danishAsciiSpellingVariant(st);
+    if (alt) hits = await queryOnce(alt);
+  }
+  return hits;
+}
+
+// Snap an embedded map-center coordinate (e.g. from plan title block) onto the closest matching named road
+// via Nominatim bounded GeoJSON geometry, and extract a road-following segment along that road.
+export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radiusM = 450) {
+  if (!coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) return null;
+  const wanted = [...new Set((streetCandidates || []).map((s) => normalizeStreetToken(s)).filter((s) => s.length >= 4))].slice(0, 3);
+  if (!wanted.length) return null;
+
+  let best = null;
+  let bestScore = Infinity;
+  for (let rank = 0; rank < wanted.length; rank++) {
+    const feats = await nominatimRoadGeometriesNear(wanted[rank], coord, radiusM);
+    if (!feats.length) continue;
+    const allPolys = feats.flatMap((f) => f.polylines);
+    const hit = closestPointOnPolylines(coord, allPolys);
+    if (!hit || hit.distM > 320) continue;
+    const score = hit.distM + rank * 45;
+    if (score < bestScore) {
+      bestScore = score;
+      best = {
+        lat: hit.proj.lat,
+        lon: hit.proj.lon,
+        roadName: feats[0].name,
+        distFromCoordM: Math.round(hit.distM),
+        segment: buildSegmentFromProjection(hit, 40),
+      };
+      // If rank 0 (primary street) matched right nearby, no need to burn extra API calls
+      if (rank === 0 && hit.distM <= 220) break;
+    }
+  }
+  return best;
+}
+
 export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, radiusM = 6000) {
   const a = normalizeStreetToken(streetA);
   const b = normalizeStreetToken(streetB);
@@ -890,29 +1114,7 @@ export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, ra
 );
 out body geom;`;
 
-  const endpoints = [
-    'https://overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
-  ];
-
-  let data = null;
-  for (const ep of endpoints) {
-    try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 9000);
-      const resp = await fetch(ep, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: `data=${encodeURIComponent(q)}`,
-        signal: ctrl.signal,
-      });
-      clearTimeout(t);
-      if (resp.ok) {
-        data = await resp.json();
-        if (Array.isArray(data?.elements) && data.elements.length) break;
-      }
-    } catch {}
-  }
+  const data = await fetchOverpassCached(q);
 
   const ways = (data?.elements || []).filter((e) => e.type === 'way' && Array.isArray(e.geometry));
   const waysA = ways.filter((w) => String(w.tags?.name || '').toLowerCase() === a.toLowerCase());
@@ -1269,8 +1471,21 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     }
   }
 
-  // Strategy 5: Direct GPS / UTM coordinates found in document
+  // Strategy 5: Direct GPS / UTM coordinates found in document — snap onto closest matching named road in OSM!
   if (parsed.coords) {
+    const snapCands = [primaryStreet, ...parsed.streetCandidates].filter(Boolean);
+    const snapped = snapCands.length ? await snapCoordToNamedRoadOsm(parsed.coords, snapCands, 350) : null;
+    if (snapped) {
+      result.method = `Indlejret koordinat (${parsed.coords.source}) + OSM-vejsnap`;
+      result.confidence = 'high';
+      result.primaryStreet = snapped.roadName || primaryStreet;
+      result.center = { lat: snapped.lat, lon: snapped.lon };
+      result.labels = [`${snapped.roadName} (${snapped.lat}, ${snapped.lon})`];
+      if (Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+        result.endpoints = snapped.segment;
+      }
+      return result;
+    }
     result.method = `Indlejret koordinat (${parsed.coords.source})`;
     result.confidence = 'medium';
     result.center = { lat: parsed.coords.lat, lon: parsed.coords.lon };

@@ -11,6 +11,8 @@ import {
   extractCoordsFromText,
   extractMentionedDistanceMeters,
   parseDanishClosureText,
+  snapCoordToNamedRoadOsm,
+  setGeoCacheHooks,
 } from '../dk-parser.js';
 import { extractGeoPdfFromBytes } from '../doc-extract.js';
 import {
@@ -179,6 +181,38 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.equal(pPermit.city, 'Hadsund', 'Filnavnets by (Hadsund) skal overtrumfe rådhusets brevhoved-by');
   assert.equal(pPermit.postcode, '', 'Rådhusets modstridende brevhoved-postnummer (9510 Arden) skal kasseres');
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
+});
+
+await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {
+  const mockStore = new Map();
+  const coord = { lat: 56.72294, lon: 10.1279 };
+  const fakeRoad = [
+    {
+      name: 'Jernbanegade',
+      address: { road: 'Jernbanegade' },
+      geojson: {
+        type: 'LineString',
+        coordinates: [
+          [10.1255, 56.7215],
+          [10.1268, 56.7222],
+          [10.1282, 56.7228],
+        ],
+      },
+    },
+  ];
+  setGeoCacheHooks({
+    get: (k) => (k.includes('polygon_geojson=1') && k.includes('Jernbanegade') ? fakeRoad : mockStore.get(k)),
+    set: (k, v) => mockStore.set(k, v),
+  });
+  try {
+    const snapped = await snapCoordToNamedRoadOsm(coord, ['Jernbanegade'], 450);
+    assert.ok(snapped, 'Skal finde nærmeste punkt på vejens LineString');
+    assert.equal(snapped.roadName, 'Jernbanegade');
+    assert.ok(snapped.distFromCoordM <= 100, `Forventede snap-afstand <= 100 m, fik ${snapped.distFromCoordM}`);
+    assert.ok(Array.isArray(snapped.segment) && snapped.segment.length >= 2, 'Skal bygge et vej-følgende linjesegment');
+  } finally {
+    setGeoCacheHooks(null);
+  }
 });
 
 console.log('\n=== 3. 2-punkts Helmert-kalibrering & GeoPDF (geo-overlay.js + doc-extract.js) ===');
