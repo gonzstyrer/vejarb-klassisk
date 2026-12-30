@@ -803,15 +803,16 @@ function filterByPostcode(hits, postcode) {
   return sameRegion.length ? sameRegion : hits;
 }
 
-export async function lookupHouseAddress(streetName, houseNo, { postcode = '', city = '' } = {}) {
+export async function lookupHouseAddress(streetName, houseNo, { postcode = '', city = '', regionId = 'dk' } = {}) {
   const st = normalizeStreetToken(streetName);
   const nr = String(houseNo || '').trim().toUpperCase();
   if (!st || !nr) return null;
+  const effRegion = postcode || city ? 'dk' : regionId;
   const q = [st, nr, postcode, city].filter(Boolean).join(' ');
-  let hits = filterByPostcode(await photonSearchDk(q, 6), postcode);
+  let hits = filterByPostcode(await photonSearchDk(q, 6, { regionId: effRegion }), postcode);
   let best = hits.find((h) => h.houseNo.toUpperCase() === nr) || hits[0];
   if (!best || best.houseNo.toUpperCase() !== nr) {
-    const nomHits = filterByPostcode(await nominatimSearchDk(q, 5), postcode);
+    const nomHits = filterByPostcode(await nominatimSearchDk(q, 5, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
     const nomBest = nomHits.find((h) => h.houseNo.toUpperCase() === nr) || nomHits[0];
     if (nomBest) best = nomBest;
   }
@@ -1563,7 +1564,7 @@ function buildCrossSegmentAroundPoint(pt, ways, halfSpanM = 35) {
 export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { municipality = '', postcode = '' } = {}) {
   if (!Array.isArray(mapLabels) || mapLabels.length < 2 || !anchorCenter) return [];
   const skipRe =
-    /^(?:stk|skt|noter|signatur|eksist|nyt|flyttet|rampe|omkørsel|arbejdsområde|kommune|dato|proj|tegnet|kontrol|godk|rev|afmærkning|delvist|spærret|arbejdskørsel|tilladt|blind|vej|uge|kl|dd)$/i;
+    /^(?:stk|skt|noter|signatur|eksist|nyt|flyttet|rampe|omkørsel|omkørselsrute|arbejdsområde|arbejdskørsel|gennemkørsel|kommune|dato|proj|tegnet|kontrol|godk|rev|afmærkning|delvist|spærret|tilladt|blind|vej|uge|kl|dd|rediger|skilteplan|skilteplanen|standardkort|hjælp|kontakt|dataforsyningen|geodatastyrelsen|geodanmark|projekter|skilte|tekst|tegn|etape|papirformat)$/i;
 
   // Deduplicate and pick clean geographic label candidates inside the map area (avoid legend on far right/bottom)
   const seen = new Set();
@@ -1591,25 +1592,56 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
     return aRoad - bRoad;
   });
 
-  // Pick up to 8 well-separated candidates on the PDF page
+  // Pick up to 10 well-separated candidates on the PDF page
   const picked = [];
   for (const c of placeFirst) {
-    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.1)) {
+    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.08)) {
       picked.push(c);
-      if (picked.length >= 8) break;
+      if (picked.length >= 10) break;
     }
   }
   if (picked.length < 2) return [];
 
   const matched = [];
-  const ctx = postcode || municipality || 'Danmark';
-  for (const c of picked.slice(0, 7)) {
+  const dLat = 14000 / 111320;
+  const dLon = 14000 / (111320 * Math.max(0.2, Math.cos((anchorCenter.lat * Math.PI) / 180)));
+  const anchorViewbox = [
+    (anchorCenter.lon - dLon).toFixed(5),
+    (anchorCenter.lat + dLat).toFixed(5),
+    (anchorCenter.lon + dLon).toFixed(5),
+    (anchorCenter.lat - dLat).toFixed(5),
+  ].join(',');
+
+  for (const c of picked.slice(0, 9)) {
     const variants = [c.text, ...danishSpellingVariants(c.text)];
     let bestClose = null;
     for (const v of variants) {
-      const q = `${v} ${ctx}`;
-      let hits = await photonSearchDk(q, 5);
-      if (!hits.length) hits = await nominatimSearchDk(q, 5);
+      const params = new URLSearchParams({
+        format: 'jsonv2',
+        countrycodes: 'dk',
+        addressdetails: '1',
+        bounded: '1',
+        limit: '5',
+        viewbox: anchorViewbox,
+        q: v,
+      });
+      const raw = await fetchJsonSafe(`${NOMINATIM_BASE}?${params.toString()}`);
+      const hits = Array.isArray(raw)
+        ? raw
+            .map((it) => {
+              const lat = Number(it.lat);
+              const lon = Number(it.lon);
+              if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+              const addr = it.address || {};
+              return {
+                lat: Number(lat.toFixed(6)),
+                lon: Number(lon.toFixed(6)),
+                name: addr.road || it.name || String(it.display_name || '').split(',')[0].trim(),
+                type: it.type || '',
+              };
+            })
+            .filter(Boolean)
+        : [];
       const vLow = v.toLowerCase();
       const close = hits
         .filter((h) => {
@@ -1757,17 +1789,30 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     }
   }
 
-  // Strategy 3: Single house number
+  // Strategy 3: Single house number (respects regionId and multi-street context when no postcode/city is given!)
   if (parsed.singleHouseNumber) {
     const st = primaryStreet || parsed.singleHouseNumber.street;
+    let hPostcode = postcode;
+    let hCity = city;
+    if (!hPostcode && !hCity && !municipality && parsed.streetCandidates.length >= 2) {
+      const disamb = await lookupStreetDisambiguated(st, parsed.streetCandidates, { regionId, rawText });
+      if (disamb) {
+        hPostcode = disamb.postcode || '';
+        hCity = disamb.city || '';
+      }
+    }
     report(`Slår ${st} ${parsed.singleHouseNumber.number} op i OpenStreetMap...`);
-    const hit = await lookupHouseAddress(st, parsed.singleHouseNumber.number, { postcode, city });
+    const hit = await lookupHouseAddress(st, parsed.singleHouseNumber.number, {
+      postcode: hPostcode,
+      city: hCity,
+      regionId,
+    });
     if (hit) {
       result.method = 'OpenStreetMap adresseopslag';
       result.confidence = 'medium';
       result.primaryStreet = hit.name || st;
-      result.postcode = hit.postcode || postcode;
-      result.city = hit.city || city;
+      result.postcode = hit.postcode || hPostcode || postcode;
+      result.city = hit.city || hCity || city;
       result.center = { lat: hit.lat, lon: hit.lon };
       result.labels = [hit.label];
       result.notes.push('Enkelt husnummer fundet — tegn spærringen på kortet eller kalibrér skilteplanen med 2-punkts overlay.');

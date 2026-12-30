@@ -17,7 +17,7 @@ import {
   findOsmIntersection,
   setGeoCacheHooks,
 } from '../dk-parser.js';
-import { extractGeoPdfFromBytes, reconstructPdfTextRuns, applyWhiteAnchoredContrast } from '../doc-extract.js';
+import { extractGeoPdfFromBytes, reconstructPdfTextRuns, applyWhiteAnchoredContrast, unrotateCropPointToPage } from '../doc-extract.js';
 import {
   latLonToMercator,
   mercatorToLatLon,
@@ -349,6 +349,9 @@ await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele 
   applyWhiteAnchoredContrast(img);
   assert.ok(img.data[0] < 60, `Lysegrå vejtekst (160) skal gøres mørk (< 60), fik ${img.data[0]}`);
   assert.equal(img.data[4], 255, 'Hvid kortbaggrund (240) skal forblive hvid (255)');
+  // Inverse rotation of rotated OCR center-crop maps center back to crop center
+  const back = unrotateCropPointToPage(500, 500, { diag: 1000, sc: 0.75, deg: -22, crop: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }, pageW: 2000, pageH: 2000 });
+  assert.ok(Math.abs(back.nx - 0.5) < 1e-4 && Math.abs(back.ny - 0.5) < 1e-4);
 });
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {

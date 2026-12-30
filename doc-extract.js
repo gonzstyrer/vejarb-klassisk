@@ -246,6 +246,27 @@ export const MAP_OCR_TILES = [
   { name: 'se', x: 0.46, y: 0.47, w: 0.5, h: 0.45 },
 ];
 
+// Diagonal rotation angles (deg) for reading tilted road labels when 0° map tiles yield < 3 streets
+export const MAP_OCR_DIAGONAL_ANGLES = [-22, 22, -65, 65];
+export const MAP_OCR_CENTER_CROP = { x: 0.08, y: 0.1, w: 0.84, h: 0.76 };
+
+// Map a bbox center (rx, ry) on a rotated crop canvas back to normalized full-page (nx, ny)
+export function unrotateCropPointToPage(rx, ry, { diag, sc, deg, crop, pageW, pageH }) {
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = (rx - diag / 2) / Math.max(sc, 1e-6);
+  const dy = (ry - diag / 2) / Math.max(sc, 1e-6);
+  const u = dx * cos + dy * sin;
+  const v = -dx * sin + dy * cos;
+  const cx = (crop.x + crop.w / 2) * pageW;
+  const cy = (crop.y + crop.h / 2) * pageH;
+  return {
+    nx: Number(Math.max(0, Math.min(1, (cx + u) / Math.max(pageW, 1))).toFixed(5)),
+    ny: Number(Math.max(0, Math.min(1, (cy + v) / Math.max(pageH, 1))).toFixed(5)),
+  };
+}
+
 // White-anchored contrast stretches light-gray Danish map labels (lum 130..195) into crisp dark ink while keeping map backgrounds white
 export function applyWhiteAnchoredContrast(imgData) {
   const d = imgData?.data;
@@ -315,8 +336,8 @@ function ensureTesseractLoaded() {
   return tesseractLoadPromise;
 }
 
-// Extract normalized full-page (nx, ny) street-label anchors from Tesseract blocks output on a tile crop
-export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight) {
+// Extract normalized full-page (nx, ny) street-label anchors from Tesseract blocks output on a tile or rotated crop
+export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight, rotMeta = null) {
   if (!Array.isArray(blocks) || !subWidth || !subHeight) return [];
   const tx = tile ? tile.x : 0;
   const ty = tile ? tile.y : 0;
@@ -333,10 +354,15 @@ export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight)
         if (!raw || !bb) continue;
         const parsed = parseDanishClosureText(raw);
         if (!parsed.streetCandidates.length) continue;
-        const cx = ((bb.x0 + bb.x1) / 2) / subWidth;
-        const cy = ((bb.y0 + bb.y1) / 2) / subHeight;
-        const nx = Math.max(0, Math.min(1, tx + cx * tw));
-        const ny = Math.max(0, Math.min(1, ty + cy * th));
+        const rcx = (bb.x0 + bb.x1) / 2;
+        const rcy = (bb.y0 + bb.y1) / 2;
+        let nx, ny;
+        if (rotMeta) {
+          ({ nx, ny } = unrotateCropPointToPage(rcx, rcy, rotMeta));
+        } else {
+          nx = Math.max(0, Math.min(1, tx + (rcx / subWidth) * tw));
+          ny = Math.max(0, Math.min(1, ty + (rcy / subHeight) * th));
+        }
         for (const st of parsed.streetCandidates.slice(0, 2)) {
           const key = st.toLowerCase();
           if (seen.has(key)) continue;
@@ -419,6 +445,41 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
     }
     if (tileParts.length) {
       combined = [combined, ...tileParts].filter(Boolean).join('\n');
+    }
+    // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 3 unique street labels
+    const uniqueSoFar = new Set(ocrMapLabels.map((l) => l.text.toLowerCase()));
+    if (uniqueSoFar.size < 3) {
+      const crop = MAP_OCR_CENTER_CROP;
+      const sx = Math.round(crop.x * sourceCanvas.width);
+      const sy = Math.round(crop.y * sourceCanvas.height);
+      const sw = Math.max(1, Math.round(crop.w * sourceCanvas.width));
+      const sh = Math.max(1, Math.round(crop.h * sourceCanvas.height));
+      const sc = Math.min(0.75, 1900 / Math.max(sw, sh, 1));
+      const diag = Math.max(1, Math.round(Math.hypot(sw, sh) * sc));
+      for (const deg of MAP_OCR_DIAGONAL_ANGLES) {
+        const sub = document.createElement('canvas');
+        sub.width = diag;
+        sub.height = diag;
+        const sctx = sub.getContext('2d');
+        sctx.fillStyle = '#ffffff';
+        sctx.fillRect(0, 0, diag, diag);
+        sctx.translate(diag / 2, diag / 2);
+        sctx.rotate((deg * Math.PI) / 180);
+        sctx.drawImage(sourceCanvas, sx, sy, sw, sh, (-sw * sc) / 2, (-sh * sc) / 2, sw * sc, sh * sc);
+        const id = sctx.getImageData(0, 0, diag, diag);
+        applyWhiteAnchoredContrast(id);
+        sctx.putImageData(id, 0, 0);
+        const res = await runPass(sub, `Aflæser skrå vejnavne (${deg}°)`, '11', true);
+        if (res.text) combined = [combined, res.text].filter(Boolean).join('\n');
+        const rotMeta = { diag, sc, deg, crop, pageW: sourceCanvas.width, pageH: sourceCanvas.height };
+        for (const lb of extractOcrMapLabelsFromBlocks(res.blocks || [], null, diag, diag, rotMeta)) {
+          const k = lb.text.toLowerCase();
+          if (!uniqueSoFar.has(k)) {
+            uniqueSoFar.add(k);
+            ocrMapLabels.push(lb);
+          }
+        }
+      }
     }
   }
 

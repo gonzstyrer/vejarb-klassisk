@@ -24,6 +24,8 @@ import {
   cleanOcrText,
   TITLE_BLOCK_CROPS,
   MAP_OCR_TILES,
+  MAP_OCR_DIAGONAL_ANGLES,
+  MAP_OCR_CENTER_CROP,
   applyWhiteAnchoredContrast,
   extractOcrMapLabelsFromBlocks,
 } from '../doc-extract.js';
@@ -172,6 +174,40 @@ async function runNodeTiledMapOcr(page, cacheKey = '') {
       if (!seenLabel.has(k)) {
         seenLabel.add(k);
         mapLabels.push(lb);
+      }
+    }
+  }
+  // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 3 unique street labels
+  if (mapLabels.length < 3) {
+    const { createCanvas } = napiCanvasMod;
+    const crop = MAP_OCR_CENTER_CROP;
+    const sx = Math.round(crop.x * canvas.width);
+    const sy = Math.round(crop.y * canvas.height);
+    const sw = Math.max(1, Math.round(crop.w * canvas.width));
+    const sh = Math.max(1, Math.round(crop.h * canvas.height));
+    const sc = Math.min(0.75, 1900 / Math.max(sw, sh, 1));
+    const diag = Math.max(1, Math.round(Math.hypot(sw, sh) * sc));
+    for (const deg of MAP_OCR_DIAGONAL_ANGLES) {
+      const sub = createCanvas(diag, diag);
+      const sctx = sub.getContext('2d');
+      sctx.fillStyle = '#ffffff';
+      sctx.fillRect(0, 0, diag, diag);
+      sctx.translate(diag / 2, diag / 2);
+      sctx.rotate((deg * Math.PI) / 180);
+      sctx.drawImage(canvas, sx, sy, sw, sh, (-sw * sc) / 2, (-sh * sc) / 2, sw * sc, sh * sc);
+      const id = sctx.getImageData(0, 0, diag, diag);
+      applyWhiteAnchoredContrast(id);
+      sctx.putImageData(id, 0, 0);
+      const res = await tesseractWorker.recognize(sub.toBuffer('image/png'), {}, { blocks: true });
+      const txt = cleanOcrText(res?.data?.text || '');
+      if (txt) parts.push(txt);
+      const rotMeta = { diag, sc, deg, crop, pageW: canvas.width, pageH: canvas.height };
+      for (const lb of extractOcrMapLabelsFromBlocks(res?.data?.blocks || [], null, diag, diag, rotMeta)) {
+        const k = lb.text.toLowerCase();
+        if (!seenLabel.has(k)) {
+          seenLabel.add(k);
+          mapLabels.push(lb);
+        }
       }
     }
   }
@@ -335,7 +371,7 @@ async function runSingleCase(rec, matchedFile) {
         );
         if (!afterStd.coords && (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 2 && !afterStd.postcode))) {
           try {
-            const tileKey = `ocr_tiles_v2|${path.basename(matchedFile)}|${stat.size}`;
+            const tileKey = `ocr_tiles_v3|${path.basename(matchedFile)}|${stat.size}`;
             const tileOcr = await runNodeTiledMapOcr(page, tileKey);
             if (tileOcr?.text) {
               ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
