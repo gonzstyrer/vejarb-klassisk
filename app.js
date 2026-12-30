@@ -13,7 +13,7 @@ import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261230e';
+} from './doc-extract.js?v=20261230h';
 import {
   computeHelmertTransform,
   planToLatLon,

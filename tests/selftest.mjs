@@ -18,7 +18,12 @@ import {
   isPointInRegion,
   getGeocodeHealth,
 } from '../dk-parser.js';
-import { extractPdfTextWithLayout, extractGeoPdfFromBytes } from '../doc-extract.js';
+import {
+  extractPdfTextWithLayout,
+  extractGeoPdfFromBytes,
+  cleanOcrText,
+  TITLE_BLOCK_CROPS,
+} from '../doc-extract.js';
 import { computeHelmertTransform, selectBestAutoTransform } from '../geo-overlay.js';
 import { extractPdfRedVectorPaths, detectClosureFeaturesFromImageData } from '../cv-detect.js';
 import {
@@ -47,7 +52,7 @@ const REGION = regionIdx >= 0 ? String(args[regionIdx + 1] || 'nordjylland').toL
 const splitIdx = args.indexOf('--split');
 const SPLIT = splitIdx >= 0 ? String(args[splitIdx + 1] || 'all').toLowerCase() : 'all';
 const SUMMARY_ONLY = args.includes('--summary-only');
-const OCR_CACHE_VERSION = 'ocr_v1';
+const OCR_CACHE_VERSION = 'ocr_v2';
 
 function collectFilesRecursive(dir) {
   const out = [];
@@ -93,11 +98,11 @@ let ocrCache = {};
 let ocrCacheDirty = false;
 const OCR_CACHE_PATH = path.join(BENCH_DIR, 'ocr-cache.json');
 
-async function renderPdfPageToCanvas(page) {
+async function renderPdfPageToCanvas(page, maxSide = 2600) {
   if (!napiCanvasMod) napiCanvasMod = await import('@napi-rs/canvas');
   const { createCanvas } = napiCanvasMod;
   const baseVp = page.getViewport({ scale: 1 });
-  const scale = Math.min(2.2, 1600 / Math.max(baseVp.width, baseVp.height, 1));
+  const scale = Math.min(3.4, maxSide / Math.max(baseVp.width, baseVp.height, 1));
   const vp = page.getViewport({ scale });
   const canvas = createCanvas(Math.max(1, Math.round(vp.width)), Math.max(1, Math.round(vp.height)));
   const ctx = canvas.getContext('2d');
@@ -105,6 +110,36 @@ async function renderPdfPageToCanvas(page) {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({ canvasContext: ctx, viewport: vp }).promise;
   return { canvas, ctx };
+}
+
+function makeNodeOcrSubCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 2000) {
+  const { createCanvas } = napiCanvasMod;
+  const sx = cropBox ? Math.round(cropBox.x * sourceCanvas.width) : 0;
+  const sy = cropBox ? Math.round(cropBox.y * sourceCanvas.height) : 0;
+  const sw = cropBox ? Math.max(1, Math.round(cropBox.w * sourceCanvas.width)) : sourceCanvas.width;
+  const sh = cropBox ? Math.max(1, Math.round(cropBox.h * sourceCanvas.height)) : sourceCanvas.height;
+  const scale = Math.min(2.2, maxSide / Math.max(sw, sh, 1));
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
+  const swapped = rotationDeg % 180 !== 0;
+  const out = createCanvas(swapped ? dh : dw, swapped ? dw : dh);
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.save();
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate((rotationDeg * Math.PI) / 180);
+  ctx.drawImage(sourceCanvas, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
+  ctx.restore();
+  const imgData = ctx.getImageData(0, 0, out.width, out.height);
+  const d = imgData.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const c = Math.max(0, Math.min(255, (lum - 128) * 1.45 + 128));
+    d[i] = d[i + 1] = d[i + 2] = c;
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return out;
 }
 
 async function runNodeDanishOcr(canvas, cacheKey = '') {
@@ -115,11 +150,46 @@ async function runNodeDanishOcr(canvas, cacheKey = '') {
     const { createWorker } = await import('tesseract.js');
     tesseractWorker = await createWorker('dan');
   }
-  const pngBuf = canvas.toBuffer('image/png');
-  const res = await tesseractWorker.recognize(pngBuf);
+  const recognizeWithPsm = async (subCanvas, psm) => {
+    await tesseractWorker.setParameters({ tessedit_pageseg_mode: psm });
+    const res = await tesseractWorker.recognize(subCanvas.toBuffer('image/png'));
+    return {
+      text: cleanOcrText(res?.data?.text || ''),
+      confidence: Math.round(Number(res?.data?.confidence || 0)),
+    };
+  };
+
+  // 1) High-res cropped title blocks (bottom-right, bottom-left, top banner)
+  const titleParts = [];
+  let bestTitleConf = 0;
+  for (const crop of TITLE_BLOCK_CROPS) {
+    const sub = makeNodeOcrSubCanvas(canvas, 0, crop, 1800);
+    const r = await recognizeWithPsm(sub, '6');
+    if (r.text && r.confidence >= 42) {
+      titleParts.push(r.text);
+      if (r.confidence > bestTitleConf) bestTitleConf = r.confidence;
+    }
+  }
+
+  // 2) Full-map sparse text OCR (PSM 11)
+  const fullSub = makeNodeOcrSubCanvas(canvas, 0, null, 2400);
+  let best = await recognizeWithPsm(fullSub, '11');
+
+  // 3) Rotation fallback (90°/270°) on sideways plans when title blocks + full page are weak
+  if (bestTitleConf < 55 && (best.confidence < 48 || best.text.replace(/\s+/g, '').length < 30)) {
+    for (const deg of [90, 270]) {
+      const rotSub = makeNodeOcrSubCanvas(canvas, deg, null, 2000);
+      const cand = await recognizeWithPsm(rotSub, '11');
+      if (cand.confidence > best.confidence + 6 || cand.text.length > best.text.length * 1.5) {
+        best = cand;
+      }
+    }
+  }
+
   const out = {
-    text: String(res?.data?.text || '').trim(),
-    confidence: Math.round(Number(res?.data?.confidence || 0)),
+    text: [...titleParts, best.text].filter(Boolean).join('\n'),
+    titleText: titleParts.join('\n'),
+    confidence: Math.max(best.confidence, bestTitleConf),
   };
   if (cacheKey) {
     ocrCache[cacheKey] = out;

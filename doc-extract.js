@@ -119,15 +119,38 @@ export function extractGeoPdfFromBytes(arrayBuffer) {
   };
 }
 
+// Clean classic OCR noise lines (keeps lines with real Danish letters/digits, drops pure punctuation/garbage)
+export function cleanOcrText(rawText) {
+  const lines = String(rawText || '').split(/\r?\n/);
+  const kept = [];
+  for (const line of lines) {
+    const t = line.replace(/[|¦~`^_*]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (t.length < 3) continue;
+    const alnum = (t.match(/[A-Za-zÆØÅæøå0-9]/g) || []).length;
+    if (alnum < 3 || alnum / t.length < 0.48) continue;
+    // Drop lines made exclusively of 1-2 letter fragments like "a b c d"
+    const realWords = t.split(/\s+/).filter((w) => /[A-Za-zÆØÅæøå0-9]{3,}/.test(w));
+    if (!realWords.length) continue;
+    kept.push(t);
+  }
+  return kept.join('\n');
+}
+
+// Crop boxes for Danish CAD/contractor title blocks (bottom-right, bottom-left, top banner)
+export const TITLE_BLOCK_CROPS = [
+  { name: 'bottom-right', x: 0.56, y: 0.66, w: 0.44, h: 0.34 },
+  { name: 'bottom-left', x: 0.0, y: 0.66, w: 0.44, h: 0.34 },
+  { name: 'top-banner', x: 0.0, y: 0.0, w: 1.0, h: 0.2 },
+];
+
 // Preprocess a canvas to grayscale + high contrast for better classic OCR accuracy
-function makeOcrCanvas(sourceCanvas, rotationDeg = 0, cropBox = null) {
+function makeOcrCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 2400) {
   const sx = cropBox ? Math.round(cropBox.x * sourceCanvas.width) : 0;
   const sy = cropBox ? Math.round(cropBox.y * sourceCanvas.height) : 0;
   const sw = cropBox ? Math.max(1, Math.round(cropBox.w * sourceCanvas.width)) : sourceCanvas.width;
   const sh = cropBox ? Math.max(1, Math.round(cropBox.h * sourceCanvas.height)) : sourceCanvas.height;
 
-  const maxSide = 2200;
-  const scale = Math.min(1.5, maxSide / Math.max(sw, sh, 1));
+  const scale = Math.min(2.2, maxSide / Math.max(sw, sh, 1));
   const dw = Math.max(1, Math.round(sw * scale));
   const dh = Math.max(1, Math.round(sh * scale));
 
@@ -145,12 +168,11 @@ function makeOcrCanvas(sourceCanvas, rotationDeg = 0, cropBox = null) {
   ctx.drawImage(sourceCanvas, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
   ctx.restore();
 
-  // Gentle contrast boost + grayscale for crisper Tesseract recognition
   const imgData = ctx.getImageData(0, 0, out.width, out.height);
   const d = imgData.data;
   for (let i = 0; i < d.length; i += 4) {
     const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const contrasted = Math.max(0, Math.min(255, (lum - 128) * 1.35 + 128));
+    const contrasted = Math.max(0, Math.min(255, (lum - 128) * 1.45 + 128));
     d[i] = d[i + 1] = d[i + 2] = contrasted;
   }
   ctx.putImageData(imgData, 0, 0);
@@ -174,7 +196,9 @@ function ensureTesseractLoaded() {
   return tesseractLoadPromise;
 }
 
-// Run local browser-side Danish OCR (Tesseract.js WASM) on a canvas
+// Run local browser-side Danish OCR (Tesseract.js WASM):
+// 1) High-res cropped title blocks (bottom-right, bottom-left, top banner)
+// 2) Full-map sparse text OCR (PSM 11) + 90°/270° rotation fallback on sideways plans
 export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotations = true } = {}) {
   const report = (msg) => {
     if (typeof onProgress === 'function') onProgress(msg);
@@ -182,38 +206,54 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
   report('Indlæser dansk OCR-motor (Tesseract.js lokalt i browseren)...');
   const Tesseract = await ensureTesseractLoaded();
 
-  const runPass = async (canvas, label) => {
+  const runPass = async (canvas, label, psm = '11') => {
     const res = await Tesseract.recognize(canvas, 'dan', {
+      tessedit_pageseg_mode: psm,
       logger: (m) => {
         if (m.status === 'recognizing text' && Number.isFinite(m.progress)) {
           report(`${label}: ${Math.round(m.progress * 100)} %`);
         }
       },
     });
-    const text = String(res?.data?.text || '').trim();
+    const text = cleanOcrText(res?.data?.text || '');
     const confidence = Number(res?.data?.confidence || 0);
     return { text, confidence };
   };
 
-  const mainCanvas = makeOcrCanvas(sourceCanvas, 0);
-  let best = await runPass(mainCanvas, 'Kører dansk OCR (0°)');
+  // Pass 1: High-res title blocks (where municipality, postcode, address & project title live)
+  const titleParts = [];
+  let bestTitleConf = 0;
+  for (const crop of TITLE_BLOCK_CROPS) {
+    const cropCanvas = makeOcrCanvas(sourceCanvas, 0, crop, 1800);
+    const res = await runPass(cropCanvas, `Aflæser titelfelt (${crop.name})`, '6');
+    if (res.text && res.confidence >= 42) {
+      titleParts.push(res.text);
+      if (res.confidence > bestTitleConf) bestTitleConf = res.confidence;
+    }
+  }
+
+  // Pass 2: Full-page sparse text OCR (PSM 11 catches scattered map street & town labels much better than PSM 3)
+  const mainCanvas = makeOcrCanvas(sourceCanvas, 0, null, 2400);
+  let best = await runPass(mainCanvas, 'Kører dansk kort-OCR (0°)', '11');
   let bestRotation = 0;
 
-  // If confidence is very low or text is very sparse, try 90° and 270° (common for sideways plans)
-  if (tryRotations && (best.confidence < 45 || best.text.replace(/\s+/g, '').length < 25)) {
+  // Pass 3: Rotation fallback (90°/270°) if both title blocks and full page had low confidence
+  if (tryRotations && bestTitleConf < 55 && (best.confidence < 48 || best.text.replace(/\s+/g, '').length < 30)) {
     for (const deg of [90, 270]) {
-      const rotCanvas = makeOcrCanvas(sourceCanvas, deg);
-      const cand = await runPass(rotCanvas, `Prøver dansk OCR (${deg}°)`);
-      if (cand.confidence > best.confidence + 8 || cand.text.length > best.text.length * 1.6) {
+      const rotCanvas = makeOcrCanvas(sourceCanvas, deg, null, 2200);
+      const cand = await runPass(rotCanvas, `Prøver dansk kort-OCR (${deg}°)`, '11');
+      if (cand.confidence > best.confidence + 6 || cand.text.length > best.text.length * 1.5) {
         best = cand;
         bestRotation = deg;
       }
     }
   }
 
+  const combined = [...titleParts, best.text].filter(Boolean).join('\n');
   return {
-    text: best.text,
-    confidence: Math.round(best.confidence),
+    text: combined,
+    titleText: titleParts.join('\n'),
+    confidence: Math.round(Math.max(best.confidence, bestTitleConf)),
     rotationDeg: bestRotation,
   };
 }
