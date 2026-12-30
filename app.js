@@ -1,0 +1,1822 @@
+// vejarb-klassisk — 100 % AI-fri frontend (PDF.js + Tesseract.js OCR + DAWA + Overpass + OSRM + 2-punkts Helmert-overlay + Ruteplan)
+
+import {
+  escapeHtml,
+  getSafeRawPreviewMime,
+  isSafePreviewDataUrl,
+  parseDanishClosureText,
+  resolveClosureWithDawa,
+} from './dk-parser.js?v=20261230a';
+import {
+  extractPdfTextWithLayout,
+  extractGeoPdfFromBytes,
+  runDanishOcrOnCanvas,
+} from './doc-extract.js?v=20261230a';
+import {
+  computeHelmertTransform,
+  planToLatLon,
+  getPlanCornerLatLons,
+  createRotatedPlanLeafletLayer,
+} from './geo-overlay.js?v=20261230a';
+import {
+  detectClosureFeaturesFromImageData,
+  extractPdfRedVectorPaths,
+} from './cv-detect.js?v=20261230a';
+import {
+  polyLengthM,
+  trimOsrmRouteToPreferredRoad,
+  checkRoutesShared,
+} from './shared-routes.js?v=20261230a';
+import {
+  getCorrectionStorageNames,
+  sanitizeAttachmentZipName,
+  buildZipBytes,
+} from './shared-zip.js?v=20261230a';
+
+const DF_TOKEN_STORAGE = 'vejarb_klassisk_df_token';
+const THEME_STORAGE = 'vejarb_klassisk_theme';
+const MAX_PLANS = 6;
+const MAX_SAVED_CASES = 100;
+const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.min.mjs';
+const PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.4.168/pdf.worker.min.mjs';
+
+const {
+  storageKey: CASES_STORAGE_KEY,
+  dbName: CASES_IDB_NAME,
+} = getCorrectionStorageNames(typeof window !== 'undefined' ? window.location?.pathname : '', 'vejarb-klassisk');
+const CASES_IDB_STORE = 'files';
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  lat: 56.98,
+  lon: 9.83,
+  plans: [],
+  activePlanIdx: 0,
+  isSplitCompare: false,
+  drawMode: 'closure', // 'closure' | 'detour'
+  closureRawPts: [], // user-clicked anchors [[lat, lon], ...]
+  closurePts: [], // road-snapped polyline [[lat, lon], ...]
+  extraClosureSegments: [],
+  detourPts: [],
+  lastParsed: null,
+  lastResolved: null,
+  lastRouteResult: null,
+  overlayTransform: null,
+  overlayLayer: null,
+  overlayOpacity: 0.62,
+  activeBasemap: 'osm', // 'osm' | 'df-skaerm' | 'aerial'
+  calib: {
+    active: false,
+    step: 0, // 1=planP1, 2=mapP1, 3=planP2, 4=mapP2
+    p1: null,
+    g1: null,
+    p2: null,
+    g2: null,
+    mapMarkers: [],
+  },
+};
+
+let pdfjsLibCache = null;
+
+// --- Theme ---
+function initTheme() {
+  const saved = localStorage.getItem(THEME_STORAGE);
+  const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  const theme = saved || (prefersDark ? 'dark' : 'light');
+  document.documentElement.dataset.theme = theme;
+}
+
+$('btn-theme')?.addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem(THEME_STORAGE, next);
+});
+
+// --- Status helper ---
+function setStatus(msg, isError = false) {
+  const el = $('status-bar');
+  if (!el) return;
+  if (!msg) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.textContent = msg;
+  el.classList.toggle('is-error', Boolean(isError));
+  el.classList.remove('hidden');
+}
+
+// --- Leaflet Map & Basemaps (OpenStreetMap + Dataforsyningen Skærmkort / Ortofoto + Esri Satellite) ---
+const map = L.map('map', { zoomControl: true }).setView([state.lat, state.lon], 9);
+
+let currentBaseLayer = null;
+
+function getDataforsyningenToken() {
+  return (localStorage.getItem(DF_TOKEN_STORAGE) || '').trim();
+}
+
+function buildBasemapLayer(mode) {
+  const dfToken = getDataforsyningenToken();
+  if (mode === 'df-skaerm' && dfToken) {
+    return L.tileLayer.wms(`https://api.dataforsyningen.dk/topo_skaermkort_DAF?token=${encodeURIComponent(dfToken)}`, {
+      layers: 'dtk_skaermkort',
+      format: 'image/png',
+      transparent: false,
+      version: '1.1.1',
+      maxZoom: 20,
+      attribution: '&copy; Dataforsyningen (Skærmkort)',
+    });
+  }
+  if (mode === 'aerial') {
+    if (dfToken) {
+      return L.tileLayer.wms(`https://api.dataforsyningen.dk/orto_foraar_DAF?token=${encodeURIComponent(dfToken)}`, {
+        layers: 'orto_foraar',
+        format: 'image/jpeg',
+        transparent: false,
+        version: '1.1.1',
+        maxZoom: 21,
+        attribution: '&copy; Dataforsyningen (Ortofoto)',
+      });
+    }
+    return L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+      maxZoom: 19,
+      attribution: '&copy; Esri World Imagery',
+    });
+  }
+  return L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap-bidragydere',
+  });
+}
+
+function setBasemap(mode) {
+  const dfToken = getDataforsyningenToken();
+  if (mode === 'df-skaerm' && !dfToken) {
+    setStatus('DK Skærmkort kræver et gratis token fra dataforsyningen.dk — åbner Indstillinger.', false);
+    openSettingsDialog();
+    return;
+  }
+  if (currentBaseLayer) map.removeLayer(currentBaseLayer);
+  currentBaseLayer = buildBasemapLayer(mode).addTo(map);
+  state.activeBasemap = mode;
+  $('btn-map-osm')?.classList.toggle('active', mode === 'osm');
+  $('btn-map-df-skaerm')?.classList.toggle('active', mode === 'df-skaerm');
+  $('btn-map-aerial')?.classList.toggle('active', mode === 'aerial');
+  if (mode === 'aerial' && !dfToken) {
+    setStatus('Viser gratis Esri Satellitfoto (indsæt gratis Dataforsyningen-token i Indstillinger for 12,5 cm dansk Ortofoto).');
+  }
+}
+
+setBasemap('osm');
+
+$('btn-map-osm')?.addEventListener('click', () => setBasemap('osm'));
+$('btn-map-df-skaerm')?.addEventListener('click', () => setBasemap('df-skaerm'));
+$('btn-map-aerial')?.addEventListener('click', () => setBasemap('aerial'));
+
+// Map feature layers
+const centerMarker = L.marker([state.lat, state.lon], { draggable: true }).addTo(map);
+centerMarker.on('dragend', () => {
+  const ll = centerMarker.getLatLng();
+  state.lat = Number(ll.lat.toFixed(6));
+  state.lon = Number(ll.lng.toFixed(6));
+});
+
+const closureLayerGroup = L.layerGroup().addTo(map);
+const detourLayerGroup = L.layerGroup().addTo(map);
+const routesLayerGroup = L.layerGroup().addTo(map);
+const stopsLayerGroup = L.layerGroup().addTo(map);
+
+function setCenter(lat, lon, zoom = null) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  state.lat = Number(lat.toFixed(6));
+  state.lon = Number(lon.toFixed(6));
+  centerMarker.setLatLng([state.lat, state.lon]);
+  if (zoom != null) map.setView([state.lat, state.lon], zoom);
+  else map.panTo([state.lat, state.lon]);
+}
+
+function redrawUserLines() {
+  closureLayerGroup.clearLayers();
+  detourLayerGroup.clearLayers();
+
+  const drawClosedPoly = (pts) => {
+    if (!Array.isArray(pts) || pts.length < 2) return;
+    // White casing + red dashed stripe (Danish road closure look)
+    L.polyline(pts, { color: '#ffffff', weight: 9, opacity: 0.92 }).addTo(closureLayerGroup);
+    L.polyline(pts, { color: '#dc2626', weight: 5, dashArray: '10, 8', opacity: 0.98 }).addTo(closureLayerGroup);
+    L.circleMarker(pts[0], { radius: 5, color: '#991b1b', fillColor: '#ffffff', fillOpacity: 1, weight: 2.5 }).addTo(closureLayerGroup);
+    L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#991b1b', fillColor: '#ffffff', fillOpacity: 1, weight: 2.5 }).addTo(closureLayerGroup);
+  };
+
+  if (state.closurePts.length >= 2) {
+    drawClosedPoly(state.closurePts);
+  } else if (state.closureRawPts.length === 1) {
+    L.circleMarker(state.closureRawPts[0], { radius: 6, color: '#dc2626', fillColor: '#fecaca', fillOpacity: 0.9, weight: 2.5 }).addTo(closureLayerGroup);
+  }
+  for (const seg of state.extraClosureSegments) {
+    drawClosedPoly(seg);
+  }
+
+  if (state.detourPts.length >= 2) {
+    L.polyline(state.detourPts, { color: '#f59e0b', weight: 4.5, dashArray: '7, 6', opacity: 0.95 }).addTo(detourLayerGroup);
+  } else if (state.detourPts.length === 1) {
+    L.circleMarker(state.detourPts[0], { radius: 5, color: '#d97706', fillColor: '#fef3c7', fillOpacity: 0.95, weight: 2 }).addTo(detourLayerGroup);
+  }
+}
+
+// --- OSRM Road Snapping (100 % classic, zero AI) ---
+async function snapPointsToRoadOsrm(rawPts, preferredRoad = '') {
+  if (!Array.isArray(rawPts) || rawPts.length < 2) return rawPts || [];
+  const coordsStr = rawPts.map(([lat, lon]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(';');
+  const url = `https://router.project-osrm.org/route/v1/driving/${coordsStr}?overview=full&geometries=geojson&steps=true`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 8500);
+      const resp = await fetch(url, { signal: ctrl.signal });
+      clearTimeout(t);
+      if (resp.ok) {
+        const data = await resp.json();
+        const route = data?.routes?.[0];
+        if (route?.geometry?.coordinates?.length >= 2) {
+          const snapped = preferredRoad
+            ? trimOsrmRouteToPreferredRoad(route, preferredRoad)
+            : route.geometry.coordinates.map(([lon, lat]) => [Number(lat.toFixed(6)), Number(lon.toFixed(6))]);
+          if (snapped && snapped.length >= 2) return snapped;
+        }
+      }
+      if (resp.status !== 429 && resp.status < 500) break;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return rawPts;
+}
+
+// --- Drawing tools ---
+function setDrawMode(mode) {
+  state.drawMode = mode;
+  $('btn-mode-closure')?.classList.toggle('active', mode === 'closure');
+  $('btn-mode-detour')?.classList.toggle('active', mode === 'detour');
+}
+setDrawMode('closure');
+
+$('btn-mode-closure')?.addEventListener('click', () => setDrawMode('closure'));
+$('btn-mode-detour')?.addEventListener('click', () => setDrawMode('detour'));
+
+$('btn-undo-point')?.addEventListener('click', async () => {
+  if (state.drawMode === 'detour') {
+    state.detourPts.pop();
+    redrawUserLines();
+    return;
+  }
+  if (state.closureRawPts.length) {
+    state.closureRawPts.pop();
+    if (state.closureRawPts.length >= 2 && $('chk-snap-road')?.checked) {
+      state.closurePts = await snapPointsToRoadOsrm(state.closureRawPts, state.lastResolved?.primaryStreet || '');
+    } else {
+      state.closurePts = [...state.closureRawPts];
+    }
+    redrawUserLines();
+  } else if (state.extraClosureSegments.length) {
+    state.extraClosureSegments.pop();
+    redrawUserLines();
+  }
+});
+
+$('btn-clear-lines')?.addEventListener('click', () => {
+  state.closureRawPts = [];
+  state.closurePts = [];
+  state.extraClosureSegments = [];
+  state.detourPts = [];
+  routesLayerGroup.clearLayers();
+  stopsLayerGroup.clearLayers();
+  $('routes-results')?.classList.add('hidden');
+  redrawUserLines();
+  setStatus('Linjer ryddet.');
+});
+
+map.on('click', async (e) => {
+  const lat = Number(e.latlng.lat.toFixed(6));
+  const lon = Number(e.latlng.lng.toFixed(6));
+
+  // If 2-point overlay calibration is waiting for a map point:
+  if (state.calib.active && (state.calib.step === 2 || state.calib.step === 4)) {
+    handleCalibrationMapClick(lat, lon);
+    return;
+  }
+
+  if (state.drawMode === 'detour') {
+    state.detourPts.push([lat, lon]);
+    if (state.detourPts.length >= 2 && $('chk-snap-road')?.checked) {
+      state.detourPts = await snapPointsToRoadOsrm(state.detourPts);
+    }
+    redrawUserLines();
+    return;
+  }
+
+  state.closureRawPts.push([lat, lon]);
+  if (state.closureRawPts.length === 1) {
+    state.closurePts = [...state.closureRawPts];
+    setCenter(lat, lon);
+    redrawUserLines();
+    setStatus('Startpunkt sat — klik på spærringens slutpunkt på kortet.');
+  } else {
+    if ($('chk-snap-road')?.checked) {
+      setStatus('Snapper spærring til vejnettet (OSRM)...');
+      state.closurePts = await snapPointsToRoadOsrm(state.closureRawPts, state.lastResolved?.primaryStreet || '');
+    } else {
+      state.closurePts = [...state.closureRawPts];
+    }
+    const lenM = Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]));
+    const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
+    if (mid) setCenter(mid[0], mid[1]);
+    redrawUserLines();
+    setStatus(`Spærret strækning opdateret (${lenM} m). Klik "Tjek berørte busruter" for at tjekke Ruteplan.`);
+  }
+});
+
+// --- Split Compare Viewer + Live PDF Vector Rendering + 90° Rotation + Calibration Marker Canvas ---
+const MAX_PLAN_ZOOM = 12;
+let planZoom = 1;
+let planPanX = 0;
+let planPanY = 0;
+let planRotationDeg = 0;
+let planDragStart = null;
+let planPointerMoved = false;
+let planHiresTimer = null;
+let planHiresSeq = 0;
+let planHiresRenderTask = null;
+
+function getPlanRotationFitScale() {
+  if (planRotationDeg % 180 === 0) return 1;
+  const stage = $('plan-compare-stage');
+  const img = $('plan-compare-img');
+  if (!stage || !img) return 1;
+  const stageW = stage.clientWidth;
+  const stageH = stage.clientHeight;
+  const imgW = img.offsetWidth;
+  const imgH = img.offsetHeight;
+  if (stageW < 20 || stageH < 20 || imgW < 20 || imgH < 20) return 1;
+  return Math.min((stageW * 0.96) / imgH, (stageH * 0.96) / imgW);
+}
+
+// Map screen click (clientX, clientY) inside stage to normalized unrotated plan coordinates [0..1, 0..1]
+function screenClientToPlanNorm(clientX, clientY) {
+  const img = $('plan-compare-img');
+  if (!img) return null;
+  const r = img.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) return null;
+  const u = (clientX - r.left) / r.width;
+  const v = (clientY - r.top) / r.height;
+  if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+  if (planRotationDeg === 90) return { x: v, y: 1 - u };
+  if (planRotationDeg === 180) return { x: 1 - u, y: 1 - v };
+  if (planRotationDeg === 270) return { x: 1 - v, y: u };
+  return { x: u, y: v };
+}
+
+// Map normalized unrotated plan coordinates (nx, ny) to stage CSS coordinates (sx, sy)
+function planNormToStageXY(nx, ny) {
+  const stage = $('plan-compare-stage');
+  const img = $('plan-compare-img');
+  if (!stage || !img) return null;
+  const sr = stage.getBoundingClientRect();
+  const ir = img.getBoundingClientRect();
+  let u = nx;
+  let v = ny;
+  if (planRotationDeg === 90) {
+    u = 1 - ny;
+    v = nx;
+  } else if (planRotationDeg === 180) {
+    u = 1 - nx;
+    v = 1 - ny;
+  } else if (planRotationDeg === 270) {
+    u = ny;
+    v = 1 - nx;
+  }
+  return {
+    x: ir.left - sr.left + u * ir.width,
+    y: ir.top - sr.top + v * ir.height,
+  };
+}
+
+function drawPlanOverlayMarkers() {
+  const canvas = $('plan-compare-markers');
+  const stage = $('plan-compare-stage');
+  if (!canvas || !stage) return;
+  const sr = stage.getBoundingClientRect();
+  if (sr.width < 10 || sr.height < 10) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(sr.width * dpr);
+  canvas.height = Math.round(sr.height * dpr);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  // Draw detected CV red segments & O45 clusters on active plan
+  const active = state.plans[state.activePlanIdx];
+  const cv = active?.cvResult;
+  if (cv) {
+    ctx.strokeStyle = 'rgba(220, 38, 38, 0.85)';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([6, 4]);
+    for (const seg of cv.redSegments || []) {
+      if (!seg.points || seg.points.length < 2) continue;
+      ctx.beginPath();
+      seg.points.forEach(([nx, ny], idx) => {
+        const pt = planNormToStageXY(nx, ny);
+        if (!pt) return;
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
+      });
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    for (const o of cv.o45Candidates || []) {
+      const pt = planNormToStageXY(o.nx, o.ny);
+      if (!pt) continue;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.85)';
+      ctx.fill();
+      ctx.strokeStyle = '#7c2d12';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  // Draw 2-point calibration points
+  const drawCalibDot = (normPt, label, color) => {
+    if (!normPt) return;
+    const pt = planNormToStageXY(normPt.x, normPt.y);
+    if (!pt) return;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 12, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, pt.x, pt.y);
+  };
+  drawCalibDot(state.calib.p1, '1', '#16a34a');
+  drawCalibDot(state.calib.p2, '2', '#2563eb');
+  ctx.restore();
+}
+
+function clearPlanHiresOverlay() {
+  if (planHiresTimer) {
+    clearTimeout(planHiresTimer);
+    planHiresTimer = null;
+  }
+  planHiresSeq++;
+  if (planHiresRenderTask) {
+    try {
+      planHiresRenderTask.cancel();
+    } catch {}
+    planHiresRenderTask = null;
+  }
+  $('plan-compare-hires')?.classList.add('hidden');
+}
+
+function schedulePlanHiresRender(delayMs = 140) {
+  if (!state.isSplitCompare) return;
+  const active = state.plans[state.activePlanIdx];
+  if (!active?.pdfPage) return;
+  if (planHiresTimer) clearTimeout(planHiresTimer);
+  planHiresTimer = setTimeout(() => {
+    planHiresTimer = null;
+    renderPlanHiresVector();
+  }, delayMs);
+}
+
+async function renderPlanHiresVector() {
+  if (!state.isSplitCompare || planDragStart) return;
+  const active = state.plans[state.activePlanIdx];
+  const pdfPage = active?.pdfPage;
+  const stage = $('plan-compare-stage');
+  const img = $('plan-compare-img');
+  const canvas = $('plan-compare-hires');
+  if (!pdfPage || !stage || !img || !canvas) return;
+
+  const stageRect = stage.getBoundingClientRect();
+  const imgRect = img.getBoundingClientRect();
+  if (stageRect.width < 20 || stageRect.height < 20 || imgRect.width < 20 || imgRect.height < 20) return;
+
+  const seq = ++planHiresSeq;
+  if (planHiresRenderTask) {
+    try {
+      planHiresRenderTask.cancel();
+    } catch {}
+    planHiresRenderTask = null;
+  }
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const wPx = Math.max(1, Math.round(stageRect.width * dpr));
+  const hPx = Math.max(1, Math.round(stageRect.height * dpr));
+
+  const leftInStage = imgRect.left - stageRect.left;
+  const topInStage = imgRect.top - stageRect.top;
+  const totalRotation = (((pdfPage.rotate || 0) + planRotationDeg) % 360 + 360) % 360;
+  const baseVp = pdfPage.getViewport({ scale: 1, rotation: totalRotation });
+  const pdfScale = (imgRect.width / Math.max(baseVp.width, 1)) * dpr;
+  if (!Number.isFinite(pdfScale) || pdfScale <= 0) return;
+
+  const pageX = leftInStage * dpr;
+  const pageY = topInStage * dpr;
+  const pageW = imgRect.width * dpr;
+  const pageH = imgRect.height * dpr;
+
+  // Render unclipped offscreen to keep transparency-group aerial orthophotos intact
+  const fullVp = pdfPage.getViewport({
+    scale: pdfScale,
+    rotation: totalRotation,
+    offsetX: pageX,
+    offsetY: pageY,
+  });
+  const offCanvas = document.createElement('canvas');
+  offCanvas.width = wPx;
+  offCanvas.height = hPx;
+  const ctx = offCanvas.getContext('2d');
+  if (!ctx) return;
+
+  const task = pdfPage.render({ canvasContext: ctx, viewport: fullVp });
+  planHiresRenderTask = task;
+  try {
+    await task.promise;
+  } catch (err) {
+    if (err?.name === 'RenderingCancelledException') return;
+    return;
+  } finally {
+    if (planHiresRenderTask === task) planHiresRenderTask = null;
+  }
+
+  if (seq !== planHiresSeq || !state.isSplitCompare || planDragStart) return;
+  canvas.width = wPx;
+  canvas.height = hPx;
+  const dstCtx = canvas.getContext('2d');
+  if (!dstCtx) return;
+  dstCtx.clearRect(0, 0, wPx, hPx);
+  dstCtx.save();
+  dstCtx.beginPath();
+  dstCtx.rect(pageX, pageY, pageW, pageH);
+  dstCtx.clip();
+  dstCtx.drawImage(offCanvas, 0, 0);
+  dstCtx.restore();
+  canvas.classList.remove('hidden');
+}
+
+function applyPlanCompareTransform() {
+  const img = $('plan-compare-img');
+  const readout = $('plan-zoom-readout');
+  const rotBtn = $('btn-plan-rotate');
+  const effScale = planZoom * getPlanRotationFitScale();
+  if (img) {
+    img.style.transform = `translate(${planPanX.toFixed(1)}px, ${planPanY.toFixed(1)}px) scale(${effScale.toFixed(3)}) rotate(${planRotationDeg}deg)`;
+  }
+  if (readout) readout.textContent = `${Math.round(planZoom * 100)}%`;
+  if (rotBtn) {
+    rotBtn.textContent = planRotationDeg ? `↻ ${planRotationDeg}°` : '↻ 90°';
+    rotBtn.title = planRotationDeg
+      ? `Roteret ${planRotationDeg}° — klik for at rotere 90° videre (R)`
+      : 'Rotér skilteplan 90° med uret (R)';
+  }
+  clearPlanHiresOverlay();
+  drawPlanOverlayMarkers();
+  if (!planDragStart) schedulePlanHiresRender();
+}
+
+function rotatePlanCompare(deltaDeg = 90) {
+  planRotationDeg = (((planRotationDeg + deltaDeg) % 360) + 360) % 360;
+  const active = state.plans[state.activePlanIdx];
+  if (active) active.rotationDeg = planRotationDeg;
+  planPanX = 0;
+  planPanY = 0;
+  applyPlanCompareTransform();
+}
+
+function resetPlanCompareView() {
+  planZoom = 1;
+  planPanX = 0;
+  planPanY = 0;
+  applyPlanCompareTransform();
+}
+
+function updateSplitCompareActivePlan() {
+  const pager = $('split-plan-pager');
+  const idxEl = $('split-plan-index');
+  if (pager && idxEl) {
+    const multi = state.plans.length > 1;
+    pager.classList.toggle('hidden', !multi);
+    if (multi) idxEl.textContent = `${state.activePlanIdx + 1} / ${state.plans.length}`;
+  }
+  if (!state.isSplitCompare || !state.plans.length) return;
+  const active = state.plans[state.activePlanIdx];
+  const img = $('plan-compare-img');
+  const fnEl = $('split-filename');
+  if (img && active?.previewDataUrl) img.src = active.previewDataUrl;
+  if (fnEl && active) {
+    fnEl.textContent =
+      state.plans.length > 1
+        ? `Kort ${state.activePlanIdx + 1}/${state.plans.length}: ${active.fileName}`
+        : active.fileName || 'Uploadet skilteplan';
+  }
+  planRotationDeg = (((Number(active?.rotationDeg) || 0) % 360) + 360) % 360;
+  resetPlanCompareView();
+}
+
+function setSplitCompare(active) {
+  const layout = $('main-layout');
+  const bar = $('split-compare-bar');
+  const pane = $('plan-compare-pane');
+  const btn = $('btn-split-compare');
+  const hasPlan = Boolean(state.plans.length);
+  const shouldOpen = Boolean(active && hasPlan);
+  state.isSplitCompare = shouldOpen;
+  layout?.classList.toggle('is-split', shouldOpen);
+  bar?.classList.toggle('hidden', !shouldOpen);
+  pane?.classList.toggle('hidden', !shouldOpen);
+  if (btn) btn.textContent = shouldOpen ? '✕ Luk delt' : '⇔ Delt visning';
+  if (shouldOpen) {
+    updateSplitCompareActivePlan();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setTimeout(() => {
+      drawPlanOverlayMarkers();
+      schedulePlanHiresRender(40);
+    }, 220);
+  } else {
+    clearPlanHiresOverlay();
+    if (state.calib.active) cancelCalibration();
+  }
+  requestAnimationFrame(() => map.invalidateSize());
+  setTimeout(() => map.invalidateSize(), 180);
+}
+
+// --- 2-Point Overlay Calibration (2D Helmert) ---
+function clearCalibrationMapMarkers() {
+  for (const m of state.calib.mapMarkers) {
+    try {
+      map.removeLayer(m);
+    } catch {}
+  }
+  state.calib.mapMarkers = [];
+}
+
+function updateCalibUI() {
+  const banner = $('calib-banner');
+  const pill = $('calib-step-pill');
+  const instr = $('calib-instruction');
+  const stage = $('plan-compare-stage');
+  if (!banner || !pill || !instr) return;
+
+  if (!state.calib.active) {
+    banner.classList.add('hidden');
+    stage?.classList.remove('is-calibrating');
+    return;
+  }
+  banner.classList.remove('hidden');
+  stage?.classList.toggle('is-calibrating', state.calib.step === 1 || state.calib.step === 3);
+  const steps = {
+    1: ['Trin 1/4', 'Klik på punkt 1 (fx et tydeligt kryds eller rundkørsel) på skilteplanen til venstre'],
+    2: ['Trin 2/4', 'Klik nu på det SAMME punkt 1 på kortet til højre'],
+    3: ['Trin 3/4', 'Klik på punkt 2 (et andet kryds i modsat ende) på skilteplanen til venstre'],
+    4: ['Trin 4/4', 'Klik nu på det SAMME punkt 2 på kortet til højre — så lægges planen oven på kortet'],
+  };
+  const [label, text] = steps[state.calib.step] || ['Kalibrering', ''];
+  pill.textContent = label;
+  instr.textContent = text;
+}
+
+function startCalibration() {
+  if (!state.plans.length) {
+    setStatus('Upload først en skilteplan (PDF eller billede) for at bruge 2-punkts overlay.', true);
+    return;
+  }
+  clearCalibrationMapMarkers();
+  state.calib = { active: true, step: 1, p1: null, g1: null, p2: null, g2: null, mapMarkers: [] };
+  if (!state.isSplitCompare) setSplitCompare(true);
+  updateCalibUI();
+  drawPlanOverlayMarkers();
+}
+
+function cancelCalibration() {
+  clearCalibrationMapMarkers();
+  state.calib = { active: false, step: 0, p1: null, g1: null, p2: null, g2: null, mapMarkers: [] };
+  updateCalibUI();
+  drawPlanOverlayMarkers();
+}
+
+function handleCalibrationPlanClick(normPt) {
+  if (state.calib.step === 1) {
+    state.calib.p1 = normPt;
+    state.calib.step = 2;
+  } else if (state.calib.step === 3) {
+    state.calib.p2 = normPt;
+    state.calib.step = 4;
+  }
+  updateCalibUI();
+  drawPlanOverlayMarkers();
+}
+
+function handleCalibrationMapClick(lat, lon) {
+  const isFirst = state.calib.step === 2;
+  const color = isFirst ? '#16a34a' : '#2563eb';
+  const label = isFirst ? '1' : '2';
+  const marker = L.circleMarker([lat, lon], {
+    radius: 9,
+    color: '#ffffff',
+    weight: 2.5,
+    fillColor: color,
+    fillOpacity: 0.95,
+  })
+    .bindTooltip(`Kalibrering ${label}`, { permanent: true, direction: 'top' })
+    .addTo(map);
+  state.calib.mapMarkers.push(marker);
+
+  if (isFirst) {
+    state.calib.g1 = { lat, lon };
+    state.calib.step = 3;
+    updateCalibUI();
+  } else {
+    state.calib.g2 = { lat, lon };
+    const tf = computeHelmertTransform(state.calib.p1, state.calib.p2, state.calib.g1, state.calib.g2);
+    cancelCalibration();
+    if (!tf) {
+      setStatus('De to kalibreringspunkter lå for tæt på hinanden — prøv igen med to punkter længere fra hinanden.', true);
+      return;
+    }
+    activatePlanOverlay(tf, '2-punkts kalibrering');
+  }
+}
+
+function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering') {
+  const active = state.plans[state.activePlanIdx];
+  if (!active || !transform) return;
+  removePlanOverlay();
+
+  const img = new Image();
+  img.onload = () => {
+    state.overlayTransform = transform;
+    active.overlayTransform = transform;
+    state.overlayLayer = createRotatedPlanLeafletLayer(L, img, transform, { opacity: state.overlayOpacity }).addTo(map);
+
+    const corners = getPlanCornerLatLons(transform, 1, 1);
+    if (corners) {
+      map.fitBounds([
+        [corners.topLeft.lat, corners.topLeft.lon],
+        [corners.topRight.lat, corners.topRight.lon],
+        [corners.bottomRight.lat, corners.bottomRight.lon],
+        [corners.bottomLeft.lat, corners.bottomLeft.lon],
+      ], { padding: [30, 30] });
+    }
+
+    const controls = $('overlay-controls');
+    const meta = $('overlay-meta');
+    const projBtn = $('btn-project-cv');
+    controls?.classList.remove('hidden');
+    if (meta) {
+      meta.textContent = `${sourceLabel} · rotation ${transform.rotationDeg}°`;
+    }
+    const hasCv = Boolean(active.cvResult?.redSegments?.length || active.cvResult?.o45Candidates?.length >= 2);
+    projBtn?.classList.toggle('hidden', !hasCv);
+
+    setStatus(
+      hasCv
+        ? `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik "Overfør fundne røde linjer til vejen" eller klik direkte på kortet.`
+        : `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik nu direkte oven på overlayet for at sætte start- og slutpunkt.`
+    );
+  };
+  img.src = active.previewDataUrl;
+}
+
+function removePlanOverlay() {
+  if (state.overlayLayer) {
+    try {
+      map.removeLayer(state.overlayLayer);
+    } catch {}
+    state.overlayLayer = null;
+  }
+  state.overlayTransform = null;
+  $('overlay-controls')?.classList.add('hidden');
+}
+
+async function projectDetectedCvToMap() {
+  const active = state.plans[state.activePlanIdx];
+  const tf = state.overlayTransform;
+  const cv = active?.cvResult;
+  if (!tf || !cv) return;
+
+  const preferredRoad = state.lastResolved?.primaryStreet || '';
+  const projectedSegs = [];
+
+  if (cv.redSegments?.length) {
+    // Take top 3 longest detected red lines (ignore tiny duplicates)
+    for (const seg of cv.redSegments.slice(0, 3)) {
+      const gpsPts = seg.points
+        .map(([nx, ny]) => planToLatLon(tf, nx, ny))
+        .filter(Boolean)
+        .map((p) => [p.lat, p.lon]);
+      if (gpsPts.length >= 2) {
+        const snapped = $('chk-snap-road')?.checked
+          ? await snapPointsToRoadOsrm([gpsPts[0], gpsPts[gpsPts.length - 1]], preferredRoad)
+          : gpsPts;
+        projectedSegs.push(snapped);
+      }
+    }
+  } else if (cv.o45Candidates?.length >= 2) {
+    // Connect the two most distant O45 stripe clusters
+    let bestPair = [cv.o45Candidates[0], cv.o45Candidates[1]];
+    let maxD = -1;
+    for (let i = 0; i < cv.o45Candidates.length; i++) {
+      for (let j = i + 1; j < cv.o45Candidates.length; j++) {
+        const d = Math.hypot(cv.o45Candidates[i].nx - cv.o45Candidates[j].nx, cv.o45Candidates[i].ny - cv.o45Candidates[j].ny);
+        if (d > maxD) {
+          maxD = d;
+          bestPair = [cv.o45Candidates[i], cv.o45Candidates[j]];
+        }
+      }
+    }
+    const g1 = planToLatLon(tf, bestPair[0].nx, bestPair[0].ny);
+    const g2 = planToLatLon(tf, bestPair[1].nx, bestPair[1].ny);
+    if (g1 && g2) {
+      const snapped = $('chk-snap-road')?.checked
+        ? await snapPointsToRoadOsrm([[g1.lat, g1.lon], [g2.lat, g2.lon]], preferredRoad)
+        : [[g1.lat, g1.lon], [g2.lat, g2.lon]];
+      projectedSegs.push(snapped);
+    }
+  }
+
+  if (!projectedSegs.length) {
+    setStatus('Ingen røde linjer eller O45-par kunne projiceres — klik direkte oven på overlayet i stedet.', true);
+    return;
+  }
+
+  state.closurePts = projectedSegs[0];
+  state.closureRawPts = [projectedSegs[0][0], projectedSegs[0][projectedSegs[0].length - 1]];
+  state.extraClosureSegments = projectedSegs.slice(1);
+  const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
+  if (mid) setCenter(mid[0], mid[1]);
+  redrawUserLines();
+  const lenM = Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]));
+  setStatus(`Overførte ${projectedSegs.length} spærret strækning(er) (${lenM} m) fra skilteplanen og snappede til vejnettet.`);
+}
+
+// --- File Upload & PDF/Image Loading ---
+function renderPlanThumbs() {
+  const strip = $('plan-thumbs-strip');
+  if (!strip) return;
+  if (state.plans.length <= 1) {
+    strip.classList.add('hidden');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.remove('hidden');
+  strip.innerHTML = state.plans
+    .map(
+      (p, idx) =>
+        `<button type="button" class="plan-thumb-chip${idx === state.activePlanIdx ? ' active' : ''}" data-select-plan="${idx}">
+          <span>${idx + 1}. ${escapeHtml(p.fileName.slice(0, 22))}</span>
+          <span data-del-plan="${idx}" title="Fjern kort">✕</span>
+        </button>`
+    )
+    .join('');
+
+  strip.querySelectorAll('[data-select-plan]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = Number(btn.getAttribute('data-select-plan'));
+      if (Number.isFinite(idx)) selectActivePlan(idx);
+    });
+  });
+  strip.querySelectorAll('[data-del-plan]').forEach((del) => {
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const idx = Number(del.getAttribute('data-del-plan'));
+      if (Number.isFinite(idx)) removePlanAt(idx);
+    });
+  });
+}
+
+function syncActivePlanToUI() {
+  const hasPlans = state.plans.length > 0;
+  $('dropzone-empty')?.classList.toggle('hidden', hasPlans);
+  $('dropzone-preview')?.classList.toggle('hidden', !hasPlans);
+  $('ocr-extra-row')?.classList.toggle('hidden', !hasPlans);
+
+  if (hasPlans) {
+    const active = state.plans[state.activePlanIdx];
+    const previewImg = $('plan-preview-img');
+    if (previewImg) previewImg.src = active.previewDataUrl;
+    const fnEl = $('plan-filename');
+    if (fnEl) fnEl.textContent = active.fileName;
+    renderPlanThumbs();
+    if (state.isSplitCompare) updateSplitCompareActivePlan();
+    const cvBadge = $('plan-cv-badge');
+    if (cvBadge) {
+      const rCount = active.cvResult?.redSegments?.length || 0;
+      const oCount = active.cvResult?.o45Candidates?.length || 0;
+      cvBadge.textContent =
+        rCount || oCount
+          ? `Klassisk detektion: ${rCount} rød(e) linje(r), ${oCount} O45-kandidat(er)`
+          : 'Scroll / træk for at inspicere · 2-punkts overlay lægger planen på kortet';
+    }
+  }
+}
+
+function selectActivePlan(idx) {
+  if (!state.plans.length) return;
+  state.activePlanIdx = ((idx % state.plans.length) + state.plans.length) % state.plans.length;
+  syncActivePlanToUI();
+}
+
+function removePlanAt(idx) {
+  if (idx < 0 || idx >= state.plans.length) return;
+  if (state.plans.length === 1) {
+    clearAllPlans();
+    return;
+  }
+  const [removed] = state.plans.splice(idx, 1);
+  if (removed?.objectUrl && !state.plans.some((p) => p.objectUrl === removed.objectUrl)) {
+    try {
+      URL.revokeObjectURL(removed.objectUrl);
+    } catch {}
+  }
+  if (state.activePlanIdx >= state.plans.length) state.activePlanIdx = state.plans.length - 1;
+  syncActivePlanToUI();
+}
+
+function clearAllPlans() {
+  setSplitCompare(false);
+  removePlanOverlay();
+  planRotationDeg = 0;
+  for (const p of state.plans) {
+    if (p.objectUrl) {
+      try {
+        URL.revokeObjectURL(p.objectUrl);
+      } catch {}
+    }
+  }
+  state.plans = [];
+  state.activePlanIdx = 0;
+  state.lastParsed = null;
+  state.lastResolved = null;
+  const fi = $('file-input');
+  if (fi) fi.value = '';
+  const extra = $('extra-info-input');
+  if (extra) extra.value = '';
+  $('analysis-box')?.classList.add('hidden');
+  syncActivePlanToUI();
+}
+
+function openUploadedInNewTab(e) {
+  if (e) e.stopPropagation();
+  const active = state.plans[state.activePlanIdx];
+  if (active?.objectUrl) {
+    window.open(active.objectUrl, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  if (isSafePreviewDataUrl(active?.previewDataUrl || '')) {
+    window.open(active.previewDataUrl, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  setStatus('Kun PDF, PNG, JPEG og WebP kan åbnes råt i en ny fane.', true);
+}
+
+async function loadPdfJs() {
+  if (pdfjsLibCache) return pdfjsLibCache;
+  const lib = await import(PDFJS_CDN);
+  lib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+  pdfjsLibCache = lib;
+  return lib;
+}
+
+async function addPlanFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  if (state.plans.length >= MAX_PLANS) {
+    setStatus(`Der er allerede ${MAX_PLANS} kort i sagen (maksimum).`, true);
+    return;
+  }
+
+  const firstNewIdx = state.plans.length;
+  for (const file of files) {
+    if (state.plans.length >= MAX_PLANS) break;
+    const safeMime = getSafeRawPreviewMime(file.type, file.name);
+    if (!safeMime) {
+      setStatus(`Filtypen for "${file.name}" understøttes ikke. Kun PDF, PNG, JPEG og WebP tillades.`, true);
+      continue;
+    }
+    const objUrl = URL.createObjectURL(file);
+    const rawFileKey = `raw_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    if (safeMime === 'application/pdf') {
+      setStatus(`Indlæser PDF (${file.name})...`);
+      try {
+        const pdfjs = await loadPdfJs();
+        const buf = await file.arrayBuffer();
+        const geoPdf = extractGeoPdfFromBytes(buf);
+        const pdf = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
+        const pagesToLoad = Math.min(pdf.numPages, MAX_PLANS - state.plans.length);
+
+        for (let pageNum = 1; pageNum <= pagesToLoad; pageNum++) {
+          const page = await pdf.getPage(pageNum);
+          const baseVp = page.getViewport({ scale: 1 });
+          const scale = Math.min(3.2, 2400 / Math.max(baseVp.width, baseVp.height, 1));
+          const viewport = page.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(viewport.width);
+          canvas.height = Math.round(viewport.height);
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport }).promise;
+
+          const previewUrl = canvas.toDataURL('image/jpeg', 0.9);
+          const textInfo = await extractPdfTextWithLayout(page);
+          const labelName = pdf.numPages > 1 ? `${file.name} (side ${pageNum}/${pdf.numPages})` : file.name;
+
+          state.plans.push({
+            id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            fileName: labelName,
+            rawFile: file,
+            rawFileKey,
+            rawFileName: file.name || 'skilteplan.pdf',
+            mime: safeMime,
+            previewDataUrl: previewUrl,
+            canvas,
+            objectUrl: objUrl,
+            pdfPage: page,
+            textInfo,
+            geoPdf,
+            ocrText: '',
+            cvResult: null,
+            rotationDeg: 0,
+          });
+        }
+      } catch (err) {
+        URL.revokeObjectURL(objUrl);
+        setStatus(`Kunne ikke læse PDF (${file.name}): ${err.message}`, true);
+      }
+    } else {
+      const dataUrl = await new Promise((resolve) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => resolve(null);
+        r.readAsDataURL(file);
+      });
+      if (!dataUrl) {
+        URL.revokeObjectURL(objUrl);
+        continue;
+      }
+      const img = await new Promise((resolve) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.onerror = () => resolve(null);
+        i.src = dataUrl;
+      });
+      const canvas = document.createElement('canvas');
+      if (img) {
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        canvas.getContext('2d')?.drawImage(img, 0, 0);
+      }
+      state.plans.push({
+        id: `plan_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        fileName: file.name || `Billede_${state.plans.length + 1}.jpg`,
+        rawFile: file,
+        rawFileKey,
+        rawFileName: file.name || `Billede_${state.plans.length + 1}.jpg`,
+        mime: safeMime,
+        previewDataUrl: dataUrl,
+        canvas,
+        objectUrl: objUrl,
+        pdfPage: null,
+        textInfo: { fullText: '', titleBlockText: '', mapLabels: [], charCount: 0 },
+        geoPdf: null,
+        ocrText: '',
+        cvResult: null,
+        rotationDeg: 0,
+      });
+    }
+  }
+
+  if (state.plans.length > firstNewIdx) {
+    state.activePlanIdx = firstNewIdx;
+    syncActivePlanToUI();
+    setStatus(`Indlæste ${state.plans.length} kort. Klik "Analysér uden AI" for automatisk PDF/OCR + DAWA-opslag.`);
+  }
+}
+
+// --- Full Classic (Zero-AI) Analysis Pipeline ---
+async function runClassicAnalysis({ forceOcr = false } = {}) {
+  const extraText = ($('extra-info-input')?.value || '').trim();
+  const active = state.plans[state.activePlanIdx] || null;
+  if (!active && !extraText) {
+    setStatus('Upload en skilteplan (PDF/billede) eller skriv tekst om spærringen først.', true);
+    return;
+  }
+
+  const analyzeBtn = $('btn-analyze-classic');
+  if (analyzeBtn) analyzeBtn.disabled = true;
+
+  try {
+    let combinedText = extraText;
+    let ocrMeta = null;
+
+    if (active) {
+      const pdfText = active.textInfo?.fullText || '';
+      const pdfChars = active.textInfo?.charCount || 0;
+
+      // Step A: Classic vector & pixel detection (red lines + O45 stripe clusters)
+      setStatus('Analyserer farver, vektorlinjer og O45-striber lokalt i browseren...');
+      let vectorReds = [];
+      if (active.pdfPage && pdfjsLibCache) {
+        try {
+          vectorReds = await extractPdfRedVectorPaths(active.pdfPage, pdfjsLibCache);
+        } catch {}
+      }
+      let pixelCv = { redSegments: [], o45Candidates: [], yellowPixelRatio: 0, redPixelCount: 0 };
+      if (active.canvas && active.canvas.width > 0 && active.canvas.height > 0) {
+        const imgData = active.canvas.getContext('2d')?.getImageData(0, 0, active.canvas.width, active.canvas.height);
+        if (imgData) pixelCv = detectClosureFeaturesFromImageData(imgData);
+      }
+      // Prefer clean PDF red vectors when found, supplemented by pixel HSV segments & O45 stripe clusters
+      active.cvResult = {
+        redSegments: vectorReds.length ? [...vectorReds, ...pixelCv.redSegments].slice(0, 12) : pixelCv.redSegments,
+        o45Candidates: pixelCv.o45Candidates,
+        vectorRedCount: vectorReds.length,
+        pixelRedCount: pixelCv.redSegments.length,
+      };
+      syncActivePlanToUI();
+      drawPlanOverlayMarkers();
+
+      // Step B: Decide if local Danish OCR (Tesseract.js) should run
+      if ((forceOcr || (!extraText && pdfChars < 30)) && active.canvas) {
+        try {
+          ocrMeta = await runDanishOcrOnCanvas(active.canvas, {
+            onProgress: (m) => setStatus(m),
+            tryRotations: true,
+          });
+          active.ocrText = ocrMeta.text;
+        } catch (err) {
+          setStatus(`OCR kunne ikke gennemføres (${err.message}) — fortsætter med filnavn/tekst.`, false);
+        }
+      }
+
+      const textSources = [extraText, active.textInfo?.titleBlockText, pdfText, active.ocrText].filter(Boolean);
+      combinedText = textSources.join('\n');
+    }
+
+    // Step C: Deterministic Danish rule parser
+    setStatus('Udtrækker danske vejnavne, husnumre, kryds og postnumre...');
+    const parsed = parseDanishClosureText(combinedText, active?.fileName || '');
+    state.lastParsed = parsed;
+
+    // Step D: DAWA + Overpass resolution
+    const resolved = await resolveClosureWithDawa(parsed, {
+      onProgress: (m) => setStatus(m),
+    });
+    state.lastResolved = resolved;
+
+    // Step E: Apply geographic result (GeoPDF > DAWA/Overpass endpoints > DAWA center)
+    if (active?.geoPdf?.isGeoPdf && active.geoPdf.corners.length >= 2 && active.geoPdf.lpts.length >= 2) {
+      const gTf = computeHelmertTransform(
+        active.geoPdf.lpts[0],
+        active.geoPdf.lpts[2] || active.geoPdf.lpts[1],
+        active.geoPdf.corners[0],
+        active.geoPdf.corners[2] || active.geoPdf.corners[1]
+      );
+      if (gTf) {
+        activatePlanOverlay(gTf, 'Automatisk GeoPDF');
+      }
+    }
+
+    if (resolved.endpoints.length >= 2) {
+      state.closureRawPts = resolved.endpoints;
+      if ($('chk-snap-road')?.checked) {
+        setStatus('Snapper spærret strækning til vejnettet (OSRM)...');
+        state.closurePts = await snapPointsToRoadOsrm(resolved.endpoints, resolved.primaryStreet);
+      } else {
+        state.closurePts = [...resolved.endpoints];
+      }
+      state.extraClosureSegments = [];
+      redrawUserLines();
+      map.fitBounds(L.latLngBounds(state.closurePts), { padding: [55, 55], maxZoom: 16 });
+      const mid = state.closurePts[Math.floor(state.closurePts.length / 2)];
+      if (mid) setCenter(mid[0], mid[1]);
+    } else if (resolved.center) {
+      const zoom = resolved.confidence === 'low' ? 13 : 15;
+      setCenter(resolved.center.lat, resolved.center.lon, zoom);
+    }
+
+    renderAnalysisBox(parsed, resolved, active, ocrMeta);
+
+    const lenNote =
+      state.closurePts.length >= 2
+        ? ` — spærring tegnet (${Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]))} m).`
+        : resolved.center
+          ? ' — kort centreret. Brug evt. "🎯 2-punkts overlay" eller klik på kortet for den præcise strækning.'
+          : ' — brug søgefeltet eller "🎯 2-punkts overlay" for at placere planen.';
+    setStatus(`Analyse færdig uden AI (${resolved.method || 'manuel placering'})${lenNote}`);
+  } finally {
+    if (analyzeBtn) analyzeBtn.disabled = false;
+  }
+}
+
+function renderAnalysisBox(parsed, resolved, active, ocrMeta) {
+  const box = $('analysis-box');
+  if (!box) return;
+  const badge =
+    resolved.confidence === 'high'
+      ? '<span class="badge-ok">Høj sikkerhed (deterministisk)</span>'
+      : '<span class="badge-warn">Delvis fund — finjustér evt. med overlay/klik</span>';
+
+  const cv = active?.cvResult;
+  const cvLine = cv
+    ? `<p><strong>Klassisk billed-/vektordetektion:</strong> ${cv.vectorRedCount} røde PDF-vektorer, ${cv.pixelRedCount} HSV-røde linjer, ${cv.o45Candidates.length} O45-stribe-klynger</p>`
+    : '';
+  const ocrLine = ocrMeta
+    ? `<p><strong>Lokal dansk OCR (Tesseract):</strong> sikkerhed ${ocrMeta.confidence} %${ocrMeta.rotationDeg ? ` (roteret ${ocrMeta.rotationDeg}°)` : ''}</p>`
+    : '';
+  const geoPdfLine = active?.geoPdf?.isGeoPdf
+    ? `<p><strong>GeoPDF fundet:</strong> Indlejret georeferering anvendt automatisk</p>`
+    : '';
+  const betweenLine = parsed.betweenStreets
+    ? `<p><strong>Strækning:</strong> ${escapeHtml(parsed.betweenStreets.mainStreet || resolved.primaryStreet)} mellem ${escapeHtml(parsed.betweenStreets.fromStreet)} og ${escapeHtml(parsed.betweenStreets.toStreet)}</p>`
+    : parsed.houseNumberRange
+      ? `<p><strong>Husnummerinterval:</strong> ${escapeHtml(parsed.houseNumberRange.street)} nr. ${escapeHtml(parsed.houseNumberRange.from)}–${escapeHtml(parsed.houseNumberRange.to)}</p>`
+      : '';
+  const detourLine = parsed.detourStreets?.length
+    ? `<p><strong>Nævnt omkørsel:</strong> ${escapeHtml(parsed.detourStreets.join(', '))}</p>`
+    : '';
+  const distLine = parsed.distanceMeters
+    ? `<p><strong>Nævnt længde:</strong> ca. ${parsed.distanceMeters >= 1000 ? `${(parsed.distanceMeters / 1000).toFixed(1)} km` : `${parsed.distanceMeters} m`}</p>`
+    : '';
+  const notesLine = resolved.notes?.length
+    ? `<p class="muted">${escapeHtml(resolved.notes.join(' '))}</p>`
+    : '';
+
+  box.innerHTML = `
+    <p>${badge} <strong>${escapeHtml(resolved.method || 'Ingen automatisk adresse')}</strong></p>
+    <p><strong>Vej / sted:</strong> ${escapeHtml(resolved.primaryStreet || 'Ikke fundet')}${resolved.postcode ? ` · ${escapeHtml(resolved.postcode)} ${escapeHtml(resolved.city)}` : ''}</p>
+    ${betweenLine}
+    ${distLine}
+    ${detourLine}
+    ${geoPdfLine}
+    ${ocrLine}
+    ${cvLine}
+    ${notesLine}
+  `;
+  box.classList.remove('hidden');
+}
+
+// --- DAWA Live Search Box ---
+let dawaSearchTimer = null;
+async function runDawaSearchAutocomplete(query) {
+  const q = String(query || '').trim();
+  const box = $('dawa-suggestions');
+  if (!box) return;
+  if (q.length < 2) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  try {
+    const url = `https://api.dataforsyningen.dk/autocomplete?q=${encodeURIComponent(q)}&fuzzy=&per_side=7`;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const items = await resp.json();
+    if (!Array.isArray(items) || !items.length) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.innerHTML = items
+      .map(
+        (it, idx) =>
+          `<button type="button" class="suggestion-item" data-dawa-idx="${idx}">${escapeHtml(it.tekst || it.forslagstekst || '')}</button>`
+      )
+      .join('');
+    box.classList.remove('hidden');
+    box.querySelectorAll('[data-dawa-idx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const it = items[Number(btn.getAttribute('data-dawa-idx'))];
+        box.classList.add('hidden');
+        const input = $('dawa-search-input');
+        if (input) input.value = it.tekst || '';
+        const d = it.data || {};
+        if (Number.isFinite(Number(d.y)) && Number.isFinite(Number(d.x))) {
+          setCenter(Number(d.y), Number(d.x), 16);
+          setStatus(`Centreret på ${it.tekst} (DAWA).`);
+          return;
+        }
+        if (d.href) {
+          try {
+            const r2 = await fetch(d.href);
+            const full = await r2.json();
+            const pt = full?.visueltcenter || full?.adgangspunkt?.koordinater;
+            if (Array.isArray(pt) && pt.length >= 2) {
+              setCenter(Number(pt[1]), Number(pt[0]), 15);
+              setStatus(`Centreret på ${it.tekst} (DAWA).`);
+            }
+          } catch {}
+        }
+      });
+    });
+  } catch {}
+}
+
+$('dawa-search-input')?.addEventListener('input', (e) => {
+  clearTimeout(dawaSearchTimer);
+  dawaSearchTimer = setTimeout(() => runDawaSearchAutocomplete(e.target.value), 220);
+});
+$('btn-dawa-search')?.addEventListener('click', () => runDawaSearchAutocomplete($('dawa-search-input')?.value || ''));
+
+// --- Bus Route Check (Ruteplan HAFAS — shared-routes.js) ---
+async function checkBusRoutes() {
+  const btn = $('btn-check-routes');
+  if (btn) btn.disabled = true;
+  routesLayerGroup.clearLayers();
+  stopsLayerGroup.clearLayers();
+
+  const radius = Number($('radius-select')?.value || 2500);
+  let centerLat = state.lat;
+  let centerLon = state.lon;
+  if (state.closurePts.length >= 2) {
+    const b = L.latLngBounds(state.closurePts);
+    const c = b.getCenter();
+    centerLat = c.lat;
+    centerLon = c.lng;
+  }
+
+  setStatus('Henter busruter og afgange for 7 dage fra Ruteplan...');
+  try {
+    let data = null;
+    // Use local server proxy when running on localhost, else direct browser call (GitHub Pages)
+    if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
+      try {
+        const resp = await fetch('/api/check-routes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            lat: centerLat,
+            lon: centerLon,
+            radius,
+            closedSegment: state.closurePts,
+            extraClosedSegments: state.extraClosureSegments,
+            detourSegments: state.detourPts.length >= 2 ? [state.detourPts] : [],
+          }),
+        });
+        if (resp.ok) data = await resp.json();
+      } catch {}
+    }
+    if (!data) {
+      data = await checkRoutesShared({
+        lat: centerLat,
+        lon: centerLon,
+        radius,
+        closedSegment: state.closurePts,
+        extraClosedSegments: state.extraClosureSegments,
+        detourSegments: state.detourPts.length >= 2 ? [state.detourPts] : [],
+      });
+    }
+
+    state.lastRouteResult = data;
+    renderRoutesResult(data);
+    setStatus(
+      `Ruteplan-tjek færdig: ${(data.routes || []).filter((r) => r.impact === 'direct').length} direkte berørte, ` +
+        `${(data.routes || []).filter((r) => r.impact === 'indirect').length} omkørsel/indirekte ud af ${(data.routes || []).length} ruter.`
+    );
+  } catch (err) {
+    setStatus(`Kunne ikke hente busruter fra Ruteplan: ${err.message}`, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderRoutesResult(data) {
+  const box = $('routes-results');
+  if (!box) return;
+  const routes = Array.isArray(data?.routes) ? data.routes : [];
+  const stops = Array.isArray(data?.stops) ? data.stops : [];
+
+  for (const s of stops.slice(0, 60)) {
+    L.circleMarker([s.lat, s.lon], {
+      radius: 4,
+      color: '#1d4ed8',
+      fillColor: '#60a5fa',
+      fillOpacity: 0.9,
+      weight: 1.5,
+    })
+      .bindPopup(`<strong>${escapeHtml(s.name)}</strong>`)
+      .addTo(stopsLayerGroup);
+  }
+
+  const colorByImpact = { direct: '#7c3aed', indirect: '#f59e0b', none: '#16a34a' };
+  const routeLayers = [];
+  routes.forEach((r) => {
+    if (Array.isArray(r.polyline) && r.polyline.length >= 2) {
+      const layer = L.polyline(r.polyline, {
+        color: colorByImpact[r.impact] || '#16a34a',
+        weight: r.impact === 'direct' ? 4.5 : 2.8,
+        opacity: r.impact === 'direct' ? 0.9 : 0.55,
+      })
+        .bindPopup(`<strong>${escapeHtml(r.lineName)}</strong><br/>${escapeHtml(r.direction || '')}`)
+        .addTo(routesLayerGroup);
+      routeLayers.push({ route: r, layer });
+    }
+  });
+
+  if (!routes.length) {
+    box.innerHTML = '<p class="muted">Ingen busruter fundet inden for søgeradius.</p>';
+    box.classList.remove('hidden');
+    return;
+  }
+
+  const groups = [
+    { key: 'direct', title: '🟣 Direkte berørte ruter', list: routes.filter((r) => r.impact === 'direct') },
+    { key: 'indirect', title: '🟠 Omkørsel / indirekte', list: routes.filter((r) => r.impact === 'indirect') },
+    { key: 'none', title: '🟢 Ikke berørte ruter', list: routes.filter((r) => r.impact === 'none') },
+  ];
+
+  box.innerHTML = groups
+    .filter((g) => g.list.length)
+    .map(
+      (g) => `
+      <div class="route-group-title">${g.title} (${g.list.length})</div>
+      ${g.list
+        .map(
+          (r) => `
+        <div class="route-item impact-${g.key}" data-route-id="${escapeHtml(r.id || r.lineName)}">
+          <div>
+            <strong>${escapeHtml(r.lineName)}</strong>
+            <div class="muted">${escapeHtml(r.direction || '')}</div>
+          </div>
+          <span class="muted">${Number.isFinite(r.minDistM) ? `${Math.round(r.minDistM)} m` : ''}</span>
+        </div>`
+        )
+        .join('')}
+    `
+    )
+    .join('');
+
+  box.querySelectorAll('[data-route-id]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.getAttribute('data-route-id');
+      const match = routeLayers.find((x) => String(x.route.id || x.route.lineName) === id);
+      if (match?.layer) {
+        map.fitBounds(match.layer.getBounds(), { padding: [40, 40] });
+        match.layer.openPopup();
+      }
+    });
+  });
+
+  box.classList.remove('hidden');
+}
+
+// --- Local Case Saving & ZIP Export (IndexedDB + shared-zip.js) ---
+function openCasesDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(CASES_IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(CASES_IDB_STORE)) {
+        db.createObjectStore(CASES_IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPutBlob(key, blob) {
+  const db = await openCasesDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CASES_IDB_STORE, 'readwrite');
+    tx.objectStore(CASES_IDB_STORE).put(blob, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbGetBlob(key) {
+  const db = await openCasesDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CASES_IDB_STORE, 'readonly');
+    const req = tx.objectStore(CASES_IDB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbClearAll() {
+  const db = await openCasesDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CASES_IDB_STORE, 'readwrite');
+    tx.objectStore(CASES_IDB_STORE).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function loadSavedCases() {
+  try {
+    const raw = localStorage.getItem(CASES_STORAGE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function updateSavedCountUI() {
+  const list = loadSavedCases();
+  const el = $('saved-count-label');
+  if (el) el.textContent = `${list.length} gemte sager lokalt`;
+}
+
+async function saveCurrentCase() {
+  const list = loadSavedCases();
+  const attachments = [];
+  const usedKeys = new Set();
+
+  for (const p of state.plans) {
+    if (!p.rawFile || usedKeys.has(p.rawFileKey)) continue;
+    const safeMime = getSafeRawPreviewMime(p.rawFile.type, p.rawFileName);
+    if (!safeMime) continue;
+    try {
+      await idbPutBlob(p.rawFileKey, p.rawFile);
+      usedKeys.add(p.rawFileKey);
+      attachments.push({ key: p.rawFileKey, fileName: p.rawFileName, mime: safeMime });
+    } catch (err) {
+      setStatus(`Kunne ikke gemme vedhæftet fil "${p.rawFileName}" i browseren: ${err.message}`, true);
+      return;
+    }
+  }
+
+  const record = {
+    id: `case_${Date.now()}`,
+    savedAt: new Date().toISOString(),
+    note: ($('case-note-input')?.value || '').trim(),
+    street: state.lastResolved?.primaryStreet || '',
+    postcode: state.lastResolved?.postcode || '',
+    city: state.lastResolved?.city || '',
+    center: { lat: state.lat, lon: state.lon },
+    closurePts: state.closurePts,
+    extraClosureSegments: state.extraClosureSegments,
+    detourPts: state.detourPts,
+    overlayTransform: state.overlayTransform,
+    attachments,
+  };
+
+  list.push(record);
+  while (list.length > MAX_SAVED_CASES) list.shift();
+  localStorage.setItem(CASES_STORAGE_KEY, JSON.stringify(list));
+  updateSavedCountUI();
+  setStatus(`Sag gemt lokalt (${attachments.length} vedhæftet fil(er)).`);
+}
+
+async function exportSavedCasesZip() {
+  const list = loadSavedCases();
+  if (!list.length) {
+    setStatus('Der er ingen gemte sager at eksportere endnu.', true);
+    return;
+  }
+  const encoder = new TextEncoder();
+  const usedNames = new Set();
+  const entries = [];
+  const exportRecords = [];
+
+  for (const rec of list) {
+    const outAtts = [];
+    for (const att of rec.attachments || []) {
+      const blob = await idbGetBlob(att.key);
+      if (!blob) continue;
+      const safeName = sanitizeAttachmentZipName(att.fileName, att.mime, usedNames);
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      entries.push({ name: `filer/${safeName}`, data: bytes });
+      outAtts.push({ fileName: safeName, mime: att.mime, zipPath: `filer/${safeName}` });
+    }
+    exportRecords.push({ ...rec, attachments: outAtts });
+  }
+
+  const jsonBytes = encoder.encode(JSON.stringify(exportRecords, null, 2));
+  entries.unshift({ name: 'sager.json', data: jsonBytes });
+
+  const zipBytes = buildZipBytes(entries);
+  const blob = new Blob([zipBytes], { type: 'application/zip' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `vejarb-klassisk-sager-${new Date().toISOString().slice(0, 10)}.zip`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  setStatus(`Eksporterede ${list.length} sag(er) som ZIP.`);
+}
+
+// --- Settings Dialog ---
+function openSettingsDialog() {
+  const input = $('df-token-input');
+  if (input) input.value = getDataforsyningenToken();
+  $('settings-dialog')?.showModal();
+}
+
+$('btn-settings')?.addEventListener('click', openSettingsDialog);
+$('btn-close-settings')?.addEventListener('click', () => $('settings-dialog')?.close());
+$('btn-save-settings')?.addEventListener('click', () => {
+  const token = ($('df-token-input')?.value || '').trim();
+  if (token) localStorage.setItem(DF_TOKEN_STORAGE, token);
+  else localStorage.removeItem(DF_TOKEN_STORAGE);
+  $('settings-dialog')?.close();
+  // Refresh active basemap so new token takes effect immediately
+  setBasemap(state.activeBasemap);
+  setStatus(
+    token
+      ? 'Dataforsyningen-token gemt lokalt — DK Skærmkort og 12,5 cm Ortofoto er nu klar!'
+      : 'Dataforsyningen-token fjernet — bruger OpenStreetMap og Esri Satellitfoto.'
+  );
+});
+
+// --- Event Wiring ---
+const dropzone = $('dropzone');
+dropzone?.addEventListener('click', (e) => {
+  if (e.target.closest('button') || e.target.closest('#preview-thumb-wrap')) return;
+  $('file-input')?.click();
+});
+dropzone?.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  dropzone.classList.add('dragover');
+});
+dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+dropzone?.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dropzone.classList.remove('dragover');
+  if (e.dataTransfer?.files?.length) addPlanFiles(e.dataTransfer.files);
+});
+$('file-input')?.addEventListener('change', (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (files.length) addPlanFiles(files);
+});
+document.addEventListener('paste', (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const files = items.filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter(Boolean);
+  if (files.length) addPlanFiles(files);
+});
+
+$('preview-thumb-wrap')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setSplitCompare(!state.isSplitCompare);
+});
+$('btn-split-compare')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setSplitCompare(!state.isSplitCompare);
+});
+$('btn-add-more-plans')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  $('file-input')?.click();
+});
+$('btn-open-tab')?.addEventListener('click', openUploadedInNewTab);
+$('btn-open-tab-split')?.addEventListener('click', openUploadedInNewTab);
+$('btn-clear-file')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  clearAllPlans();
+});
+$('btn-clear-extra-info')?.addEventListener('click', () => {
+  const el = $('extra-info-input');
+  if (el) {
+    el.value = '';
+    el.focus();
+  }
+});
+
+$('btn-close-split')?.addEventListener('click', () => setSplitCompare(false));
+$('btn-split-prev')?.addEventListener('click', () => selectActivePlan(state.activePlanIdx - 1));
+$('btn-split-next')?.addEventListener('click', () => selectActivePlan(state.activePlanIdx + 1));
+$('btn-plan-zoom-in')?.addEventListener('click', () => {
+  planZoom = Math.min(MAX_PLAN_ZOOM, planZoom * 1.35);
+  applyPlanCompareTransform();
+});
+$('btn-plan-zoom-out')?.addEventListener('click', () => {
+  planZoom = Math.max(0.5, planZoom / 1.35);
+  applyPlanCompareTransform();
+});
+$('btn-plan-rotate')?.addEventListener('click', () => rotatePlanCompare(90));
+$('btn-plan-zoom-reset')?.addEventListener('click', resetPlanCompareView);
+
+$('btn-start-calibrate')?.addEventListener('click', startCalibration);
+$('btn-start-calibrate-split')?.addEventListener('click', startCalibration);
+$('btn-recalibrate')?.addEventListener('click', startCalibration);
+$('btn-cancel-calib')?.addEventListener('click', cancelCalibration);
+$('btn-remove-overlay')?.addEventListener('click', () => {
+  removePlanOverlay();
+  setStatus('Skilteplan-overlay fjernet fra kortet.');
+});
+$('btn-project-cv')?.addEventListener('click', projectDetectedCvToMap);
+
+$('overlay-opacity')?.addEventListener('input', (e) => {
+  const pct = Number(e.target.value);
+  state.overlayOpacity = pct / 100;
+  const valEl = $('overlay-opacity-val');
+  if (valEl) valEl.textContent = `${pct}%`;
+  state.overlayLayer?.setOpacity(state.overlayOpacity);
+});
+
+$('btn-analyze-classic')?.addEventListener('click', () => runClassicAnalysis({ forceOcr: false }));
+$('btn-force-ocr')?.addEventListener('click', () => runClassicAnalysis({ forceOcr: true }));
+$('btn-check-routes')?.addEventListener('click', checkBusRoutes);
+$('btn-save-case')?.addEventListener('click', saveCurrentCase);
+$('btn-export-zip')?.addEventListener('click', exportSavedCasesZip);
+$('btn-clear-saved')?.addEventListener('click', async () => {
+  localStorage.removeItem(CASES_STORAGE_KEY);
+  try {
+    await idbClearAll();
+  } catch {}
+  updateSavedCountUI();
+  setStatus('Alle lokalt gemte sager er slettet.');
+});
+
+// Split stage wheel, drag & calibration click handling
+const planStage = $('plan-compare-stage');
+if (planStage) {
+  planStage.addEventListener(
+    'wheel',
+    (e) => {
+      if (!state.isSplitCompare) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      const prevZoom = planZoom;
+      planZoom = Math.max(0.5, Math.min(MAX_PLAN_ZOOM, planZoom * factor));
+      const rect = planStage.getBoundingClientRect();
+      const cx = e.clientX - (rect.left + rect.width / 2);
+      const cy = e.clientY - (rect.top + rect.height / 2);
+      const ratio = planZoom / prevZoom;
+      planPanX = cx - (cx - planPanX) * ratio;
+      planPanY = cy - (cy - planPanY) * ratio;
+      applyPlanCompareTransform();
+    },
+    { passive: false }
+  );
+  planStage.addEventListener('pointerdown', (e) => {
+    planPointerMoved = false;
+    planDragStart = { x: e.clientX - planPanX, y: e.clientY - planPanY, sx: e.clientX, sy: e.clientY };
+    planStage.classList.add('is-dragging');
+    planStage.setPointerCapture(e.pointerId);
+  });
+  planStage.addEventListener('pointermove', (e) => {
+    if (!planDragStart) return;
+    if (Math.hypot(e.clientX - planDragStart.sx, e.clientY - planDragStart.sy) > 4) {
+      planPointerMoved = true;
+    }
+    planPanX = e.clientX - planDragStart.x;
+    planPanY = e.clientY - planDragStart.y;
+    applyPlanCompareTransform();
+  });
+  planStage.addEventListener('pointerup', (e) => {
+    const wasClick = !planPointerMoved;
+    planDragStart = null;
+    planStage.classList.remove('is-dragging');
+    schedulePlanHiresRender(60);
+    if (wasClick && state.calib.active && (state.calib.step === 1 || state.calib.step === 3)) {
+      const norm = screenClientToPlanNorm(e.clientX, e.clientY);
+      if (norm) handleCalibrationPlanClick(norm);
+    }
+  });
+  planStage.addEventListener('pointercancel', () => {
+    planDragStart = null;
+    planStage.classList.remove('is-dragging');
+    schedulePlanHiresRender(60);
+  });
+}
+
+window.addEventListener('resize', () => {
+  if (state.isSplitCompare) applyPlanCompareTransform();
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!state.isSplitCompare || $('settings-dialog')?.open) return;
+  const inText = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '');
+  if (e.key === 'Escape') {
+    if (state.calib.active) cancelCalibration();
+    else setSplitCompare(false);
+  } else if (!inText && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'r' || e.key === 'R')) {
+    e.preventDefault();
+    rotatePlanCompare(90);
+  } else if (state.plans.length > 1 && !inText) {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      selectActivePlan(state.activePlanIdx - 1);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      selectActivePlan(state.activePlanIdx + 1);
+    }
+  }
+});
+
+initTheme();
+updateSavedCountUI();

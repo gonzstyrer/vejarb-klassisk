@@ -1,0 +1,200 @@
+// 2-punkts kort-kalibrering (2D Helmert-transformation i Web Mercator) og roterbart gennemsigtigt Leaflet-overlay
+
+const EARTH_RADIUS_M = 6378137.0;
+const MAX_MERC_LAT = 85.05112878;
+
+export function latLonToMercator(lat, lon) {
+  const clampedLat = Math.max(-MAX_MERC_LAT, Math.min(MAX_MERC_LAT, Number(lat)));
+  const radLat = (clampedLat * Math.PI) / 180;
+  const radLon = (Number(lon) * Math.PI) / 180;
+  const mx = EARTH_RADIUS_M * radLon;
+  const my = EARTH_RADIUS_M * Math.log(Math.tan(Math.PI / 4 + radLat / 2));
+  return { x: mx, y: my };
+}
+
+export function mercatorToLatLon(mx, my) {
+  const lon = (mx / EARTH_RADIUS_M) * (180 / Math.PI);
+  const lat = (2 * Math.atan(Math.exp(my / EARTH_RADIUS_M)) - Math.PI / 2) * (180 / Math.PI);
+  return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
+}
+
+/**
+ * Compute exact 2D Helmert (similarity) transformation from plan image coordinates (x right, y down)
+ * to Web Mercator screen-aligned coordinates (X = mx right, Y = -my down).
+ * 2 point pairs uniquely determine position, scale, and arbitrary rotation (0..360 deg) with zero shear.
+ *
+ * @param {{x:number, y:number}} p1 - First point in plan coordinates (pixels or normalized 0..1)
+ * @param {{x:number, y:number}} p2 - Second point in plan coordinates
+ * @param {{lat:number, lon:number}} g1 - Matching geographic point 1
+ * @param {{lat:number, lon:number}} g2 - Matching geographic point 2
+ */
+export function computeHelmertTransform(p1, p2, g1, g2) {
+  if (!p1 || !p2 || !g1 || !g2) return null;
+  const dx = Number(p2.x) - Number(p1.x);
+  const dy = Number(p2.y) - Number(p1.y);
+  const denom = dx * dx + dy * dy;
+  if (!Number.isFinite(denom) || denom < 1e-6) return null;
+
+  const m1 = latLonToMercator(g1.lat, g1.lon);
+  const m2 = latLonToMercator(g2.lat, g2.lon);
+  // Flip Mercator Y so both image space and map space are right-handed Y-down
+  const X1 = m1.x;
+  const Y1 = -m1.y;
+  const X2 = m2.x;
+  const Y2 = -m2.y;
+
+  const dX = X2 - X1;
+  const dY = Y2 - Y1;
+  const mapDistSq = dX * dX + dY * dY;
+  if (!Number.isFinite(mapDistSq) || mapDistSq < 100) return null; // < 10 m apart is too close
+
+  // Solve:
+  //   a*dx - b*dy = dX
+  //   b*dx + a*dy = dY
+  const a = (dX * dx + dY * dy) / denom;
+  const b = (dY * dx - dX * dy) / denom;
+  const tx = X1 - (a * p1.x - b * p1.y);
+  const ty = Y1 - (b * p1.x + a * p1.y);
+
+  const scaleMPerUnit = Math.hypot(a, b);
+  const rotationRad = Math.atan2(b, a);
+  const rotationDeg = (((rotationRad * 180) / Math.PI) % 360 + 360) % 360;
+
+  return {
+    a,
+    b,
+    tx,
+    ty,
+    scaleMPerUnit,
+    rotationRad,
+    rotationDeg: Number(rotationDeg.toFixed(2)),
+    p1: { x: Number(p1.x), y: Number(p1.y) },
+    p2: { x: Number(p2.x), y: Number(p2.y) },
+    g1: { lat: Number(g1.lat), lon: Number(g1.lon) },
+    g2: { lat: Number(g2.lat), lon: Number(g2.lon) },
+  };
+}
+
+export function planToLatLon(transform, x, y) {
+  if (!transform) return null;
+  const X = transform.a * x - transform.b * y + transform.tx;
+  const Y = transform.b * x + transform.a * y + transform.ty;
+  return mercatorToLatLon(X, -Y);
+}
+
+export function latLonToPlan(transform, lat, lon) {
+  if (!transform) return null;
+  const det = transform.a * transform.a + transform.b * transform.b;
+  if (det < 1e-12) return null;
+  const m = latLonToMercator(lat, lon);
+  const X = m.x - transform.tx;
+  const Y = -m.y - transform.ty;
+  const x = (transform.a * X + transform.b * Y) / det;
+  const y = (-transform.b * X + transform.a * Y) / det;
+  return { x, y };
+}
+
+export function getPlanCornerLatLons(transform, width = 1, height = 1) {
+  if (!transform) return null;
+  return {
+    topLeft: planToLatLon(transform, 0, 0),
+    topRight: planToLatLon(transform, width, 0),
+    bottomRight: planToLatLon(transform, width, height),
+    bottomLeft: planToLatLon(transform, 0, height),
+  };
+}
+
+// Compute a Leaflet-compatible rotated/scaled transparent Canvas overlay layer
+// (works for any rotation angle 0..360° and preserves click-through pointer-events: none)
+export function createRotatedPlanLeafletLayer(L, imageEl, transform, { opacity = 0.62 } = {}) {
+  const RotatedOverlay = L.Layer.extend({
+    initialize(img, tf, opts) {
+      this._img = img;
+      this._tf = tf;
+      this._opacity = opts?.opacity ?? 0.62;
+    },
+
+    onAdd(map) {
+      this._map = map;
+      this._canvas = L.DomUtil.create('canvas', 'leaflet-rotated-plan-overlay');
+      this._canvas.style.position = 'absolute';
+      this._canvas.style.top = '0';
+      this._canvas.style.left = '0';
+      this._canvas.style.pointerEvents = 'none';
+      this._canvas.style.zIndex = '350';
+      this._canvas.style.opacity = String(this._opacity);
+      map.getPanes().overlayPane.appendChild(this._canvas);
+      map.on('move zoom viewreset resize', this._redraw, this);
+      this._redraw();
+    },
+
+    onRemove(map) {
+      map.off('move zoom viewreset resize', this._redraw, this);
+      if (this._canvas && this._canvas.parentNode) {
+        this._canvas.parentNode.removeChild(this._canvas);
+      }
+      this._canvas = null;
+      this._map = null;
+    },
+
+    setOpacity(val) {
+      this._opacity = Math.max(0, Math.min(1, Number(val)));
+      if (this._canvas) this._canvas.style.opacity = String(this._opacity);
+    },
+
+    setTransform(tf) {
+      this._tf = tf;
+      this._redraw();
+    },
+
+    _redraw() {
+      if (!this._map || !this._canvas || !this._img || !this._tf) return;
+      const w = this._img.naturalWidth || this._img.width;
+      const h = this._img.naturalHeight || this._img.height;
+      if (!w || !h) return;
+
+      const corners = getPlanCornerLatLons(this._tf, 1, 1);
+      const pTL = this._map.latLngToLayerPoint([corners.topLeft.lat, corners.topLeft.lon]);
+      const pTR = this._map.latLngToLayerPoint([corners.topRight.lat, corners.topRight.lon]);
+      const pBR = this._map.latLngToLayerPoint([corners.bottomRight.lat, corners.bottomRight.lon]);
+      const pBL = this._map.latLngToLayerPoint([corners.bottomLeft.lat, corners.bottomLeft.lon]);
+
+      const minX = Math.floor(Math.min(pTL.x, pTR.x, pBR.x, pBL.x)) - 2;
+      const minY = Math.floor(Math.min(pTL.y, pTR.y, pBR.y, pBL.y)) - 2;
+      const maxX = Math.ceil(Math.max(pTL.x, pTR.x, pBR.x, pBL.x)) + 2;
+      const maxY = Math.ceil(Math.max(pTL.y, pTR.y, pBR.y, pBL.y)) + 2;
+
+      const cw = Math.max(1, maxX - minX);
+      const ch = Math.max(1, maxY - minY);
+      // Cap canvas backing store so huge zoom levels stay snappy in the browser
+      const maxBacking = 3200;
+      const scaleDown = Math.min(1, maxBacking / Math.max(cw, ch, 1));
+
+      this._canvas.style.width = `${cw}px`;
+      this._canvas.style.height = `${ch}px`;
+      this._canvas.width = Math.max(1, Math.round(cw * scaleDown));
+      this._canvas.height = Math.max(1, Math.round(ch * scaleDown));
+      L.DomUtil.setPosition(this._canvas, L.point(minX, minY));
+
+      const ctx = this._canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
+
+      // Affine transform from image pixels [0..w, 0..h] to canvas coordinates:
+      // (0,0) -> (pTL - min), (w,0) -> (pTR - min), (0,h) -> (pBL - min)
+      const ox = (pTL.x - minX) * scaleDown;
+      const oy = (pTL.y - minY) * scaleDown;
+      const ux = ((pTR.x - pTL.x) * scaleDown) / w;
+      const uy = ((pTR.y - pTL.y) * scaleDown) / w;
+      const vx = ((pBL.x - pTL.x) * scaleDown) / h;
+      const vy = ((pBL.y - pTL.y) * scaleDown) / h;
+
+      ctx.save();
+      ctx.setTransform(ux, uy, vx, vy, ox, oy);
+      ctx.drawImage(this._img, 0, 0, w, h);
+      ctx.restore();
+    },
+  });
+
+  return new RotatedOverlay(imageEl, transform, { opacity });
+}

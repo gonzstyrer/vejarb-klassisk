@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="da">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vejarbejde & Busruter — Klassisk (uden AI)</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="styles.css?v=20261230a" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">🧭</div>
+          <div>
+            <h1>Vejarbejde &amp; Busruter <span class="brand-pill">Uden AI</span></h1>
+            <p class="subtitle">Skilteplan → PDF/OCR + DAWA + 2-punkts kort-overlay → berørte busruter via Ruteplan</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button
+            id="btn-theme"
+            class="theme-toggle"
+            type="button"
+            aria-label="Skift mellem lyst og mørkt tema"
+          >
+            <span class="theme-opt theme-opt-to-dark">🌙 Mørk</span>
+            <span class="theme-opt theme-opt-to-light">☀️ Lys</span>
+          </button>
+          <button id="btn-settings" class="btn btn-ghost" type="button">⚙️ Kortlag &amp; Indstillinger</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-layout" class="layout">
+      <!-- Split 50/50 Compare Bar & Plan Viewer -->
+      <section id="split-compare-bar" class="split-compare-bar hidden" aria-label="Delt visning og kalibrering">
+        <div class="split-compare-title">
+          <span class="split-badge">Delt visning</span>
+          <strong id="split-filename">Skilteplan</strong>
+          <span id="split-hint-text" class="muted split-hint">Scroll for zoom · Træk for at panorere · R for rotation</span>
+        </div>
+        <div class="split-compare-actions">
+          <div id="split-plan-pager" class="zoom-group hidden" role="group" aria-label="Skift mellem uploadede kort">
+            <button id="btn-split-prev" class="btn btn-small btn-secondary" type="button" title="Forrige kort (←)">‹</button>
+            <span id="split-plan-index" class="zoom-readout">1 / 1</span>
+            <button id="btn-split-next" class="btn btn-small btn-secondary" type="button" title="Næste kort (→)">›</button>
+          </div>
+          <button id="btn-start-calibrate-split" class="btn btn-small btn-primary" type="button" title="Klik 2 fælles punkter på skilteplan og kort for at lægge planen oven på kortet">
+            🎯 2-punkts overlay
+          </button>
+          <div class="zoom-group" role="group" aria-label="Zoom og rotation i skilteplan">
+            <button id="btn-plan-zoom-out" class="btn btn-small btn-secondary" type="button" title="Zoom ud">−</button>
+            <span id="plan-zoom-readout" class="zoom-readout">100%</span>
+            <button id="btn-plan-zoom-in" class="btn btn-small btn-secondary" type="button" title="Zoom ind">+</button>
+            <button id="btn-plan-rotate" class="btn btn-small btn-secondary" type="button" title="Rotér skilteplan 90° med uret (R)">↻ 90°</button>
+            <button id="btn-plan-zoom-reset" class="btn btn-small btn-secondary" type="button" title="Tilpas til rude">Tilpas</button>
+          </div>
+          <button id="btn-open-tab-split" class="btn btn-small btn-secondary" type="button" title="Åbn rå PDF eller billede i ny fane">
+            ↗ Ny fane
+          </button>
+          <button id="btn-close-split" class="btn btn-small btn-danger" type="button" title="Luk delt visning (Esc)">
+            ✕ Luk
+          </button>
+        </div>
+      </section>
+
+      <!-- Calibration guidance banner (shown during 2-point overlay calibration) -->
+      <section id="calib-banner" class="calib-banner hidden" aria-live="polite">
+        <div class="calib-banner-text">
+          <span class="calib-step-pill" id="calib-step-pill">Trin 1/4</span>
+          <strong id="calib-instruction">Klik på et tydeligt kryds (punkt 1) på skilteplanen til venstre</strong>
+        </div>
+        <button id="btn-cancel-calib" class="btn btn-small btn-ghost" type="button">✕ Annuller</button>
+      </section>
+
+      <section id="plan-compare-pane" class="plan-compare-pane hidden">
+        <div id="plan-compare-stage" class="plan-compare-stage">
+          <img id="plan-compare-img" alt="Uploadet skilteplan til sammenligning" draggable="false" />
+          <canvas id="plan-compare-hires" class="plan-compare-hires hidden" aria-hidden="true"></canvas>
+          <canvas id="plan-compare-markers" class="plan-compare-markers" aria-hidden="true"></canvas>
+        </div>
+        <div class="plan-compare-footer">
+          <span>📄 Uploadet skilteplan</span>
+          <span id="plan-cv-badge" class="muted">Scroll / træk for at inspicere · 2-punkts overlay lægger planen på kortet</span>
+        </div>
+      </section>
+
+      <section class="panel-left">
+        <!-- Step 1: Upload & deterministic analysis -->
+        <div class="card">
+          <div class="card-header">
+            <span class="step-badge">1</span>
+            <h2>Skilteplan (PDF/billede) eller ren tekst</h2>
+          </div>
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Træk PDF eller billede hertil">
+            <input id="file-input" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden />
+            <div id="dropzone-empty" class="dropzone-empty">
+              <div class="drop-icon">📄</div>
+              <p><strong>Træk en eller flere PDF'er / billeder hertil</strong></p>
+              <p class="muted">eller klik for at vælge filer (op til 6 kort), eller tryk <strong>Ctrl+V</strong></p>
+            </div>
+            <div id="dropzone-preview" class="dropzone-preview hidden">
+              <div id="preview-thumb-wrap" class="preview-thumb-wrap" title="Klik for at åbne delt visning">
+                <img id="plan-preview-img" alt="Forhåndsvisning af skilteplan" />
+                <span class="preview-open-badge" aria-hidden="true">⇔ Delt visning</span>
+              </div>
+              <div class="preview-meta">
+                <span id="plan-filename" class="filename"></span>
+                <div class="preview-actions">
+                  <button id="btn-split-compare" class="btn btn-small btn-primary" type="button">⇔ Delt visning</button>
+                  <button id="btn-add-more-plans" class="btn btn-small btn-secondary" type="button">+ Kort</button>
+                  <button id="btn-open-tab" class="btn btn-small btn-secondary" type="button" title="Åbn rå fil i ny fane">↗</button>
+                  <button id="btn-clear-file" class="btn btn-small btn-ghost" type="button">Ryd</button>
+                </div>
+              </div>
+              <div id="plan-thumbs-strip" class="plan-thumbs-strip hidden"></div>
+            </div>
+          </div>
+
+          <div class="extra-info-wrap">
+            <div class="extra-info-head">
+              <label for="extra-info-input">Tekst om spærringen (valgfrit — virker også uden PDF)</label>
+              <button id="btn-clear-extra-info" class="btn btn-small btn-ghost" type="button">Ryd</button>
+            </div>
+            <textarea
+              id="extra-info-input"
+              rows="2"
+              placeholder="Fx 'Gislumvej mellem Svoldrupvej og Herredsvej, 9600 Aars' eller 'Bredgade nr. 10-24, 9610 Nørager'..."
+            ></textarea>
+          </div>
+
+          <div class="action-row">
+            <button id="btn-analyze-classic" class="btn btn-primary btn-full" type="button">
+              🔍 Analysér uden AI (PDF / OCR + DAWA)
+            </button>
+          </div>
+          <div id="ocr-extra-row" class="action-row hidden">
+            <button id="btn-force-ocr" class="btn btn-small btn-secondary" type="button" title="Kør lokal dansk Tesseract OCR på billedet (hvis PDF-tekst mangler)">
+              🔤 Kør dansk OCR
+            </button>
+            <button id="btn-start-calibrate" class="btn btn-small btn-secondary" type="button" title="Kalibrér skilteplanen oven på kortet med 2 klik-par">
+              🎯 2-punkts overlay
+            </button>
+          </div>
+
+          <div id="analysis-box" class="analysis-box hidden"></div>
+        </div>
+
+        <!-- Step 2: Map placement, overlay controls & DAWA search -->
+        <div class="card">
+          <div class="card-header">
+            <span class="step-badge">2</span>
+            <h2>Placér &amp; justér spærret strækning</h2>
+          </div>
+
+          <div class="search-row">
+            <input
+              id="dawa-search-input"
+              type="text"
+              placeholder="Søg dansk vej, husnummer eller by (DAWA)..."
+              autocomplete="off"
+            />
+            <button id="btn-dawa-search" class="btn btn-secondary" type="button">Søg</button>
+          </div>
+          <div id="dawa-suggestions" class="suggestions hidden"></div>
+
+          <!-- Overlay control panel (visible when 2-point overlay or GeoPDF is active) -->
+          <div id="overlay-controls" class="overlay-controls hidden">
+            <div class="overlay-controls-head">
+              <strong>🗺️ Skilteplan-overlay aktivt</strong>
+              <span id="overlay-meta" class="muted"></span>
+            </div>
+            <label class="slider-row">
+              <span>Gennemsigtighed</span>
+              <input id="overlay-opacity" type="range" min="10" max="100" value="62" />
+              <span id="overlay-opacity-val">62%</span>
+            </label>
+            <div class="overlay-btn-row">
+              <button id="btn-project-cv" class="btn btn-small btn-primary hidden" type="button">
+                ✨ Overfør fundne røde linjer til vejen
+              </button>
+              <button id="btn-recalibrate" class="btn btn-small btn-secondary" type="button">🔄 Kalibrér igen</button>
+              <button id="btn-remove-overlay" class="btn btn-small btn-ghost" type="button">✕ Fjern overlay</button>
+            </div>
+          </div>
+
+          <div class="draw-tools">
+            <button id="btn-mode-closure" class="btn btn-small btn-secondary" type="button">🚧 Tegn spærret vej</button>
+            <button id="btn-mode-detour" class="btn btn-small btn-secondary" type="button">🔀 Tegn omkørsel</button>
+            <button id="btn-undo-point" class="btn btn-small btn-ghost" type="button">↩ Fortryd</button>
+            <button id="btn-clear-lines" class="btn btn-small btn-ghost" type="button">🗑 Ryd linjer</button>
+          </div>
+          <label class="checkbox-row">
+            <input id="chk-snap-road" type="checkbox" checked />
+            <span>Snap automatisk til vejforløb (OSRM)</span>
+          </label>
+          <p class="muted tiny-help" id="draw-help-text">
+            Tip: Klik på kortet (eller direkte gennem et aktivt 2-punkts overlay) for at sætte start- og slutpunkt for spærringen.
+          </p>
+        </div>
+
+        <!-- Step 3: Bus routes check (Ruteplan HAFAS) -->
+        <div class="card">
+          <div class="card-header">
+            <span class="step-badge">3</span>
+            <h2>Tjek berørte busruter (Ruteplan)</h2>
+          </div>
+          <div class="radius-row">
+            <label for="radius-select">Søgeradius:</label>
+            <select id="radius-select">
+              <option value="1500">1,5 km (by)</option>
+              <option value="2500" selected>2,5 km (standard)</option>
+              <option value="4000">4,0 km (landevej)</option>
+            </select>
+          </div>
+          <button id="btn-check-routes" class="btn btn-accent btn-full" type="button">
+            🚌 Tjek berørte busruter (7 dage inkl. skolebusser)
+          </button>
+
+          <div id="status-bar" class="status-bar hidden" role="status"></div>
+          <div id="routes-results" class="routes-results hidden"></div>
+        </div>
+
+        <!-- Save & Export (ZIP + JSON) -->
+        <div class="card">
+          <div class="card-header">
+            <span class="step-badge">💾</span>
+            <h2>Gem sag &amp; eksportér ZIP</h2>
+          </div>
+          <div class="save-row">
+            <input id="case-note-input" type="text" placeholder="Evt. kort note til sagen..." />
+            <button id="btn-save-case" class="btn btn-small btn-secondary" type="button">Gem sag</button>
+          </div>
+          <div class="export-row">
+            <span id="saved-count-label" class="muted">0 gemte sager lokalt</span>
+            <div class="export-actions">
+              <button id="btn-export-zip" class="btn btn-small btn-secondary" type="button">📦 Eksportér ZIP</button>
+              <button id="btn-clear-saved" class="btn btn-small btn-ghost" type="button">Ryd gemte</button>
+            </div>
+          </div>
+          <p class="muted tiny-help">
+            Gemte sager og vedhæftede PDF/billeder lagres lokalt og ukrypteret i din browser og kan indeholde personoplysninger.
+          </p>
+        </div>
+      </section>
+
+      <section class="panel-right">
+        <div class="map-toolbar">
+          <div class="basemap-switcher" role="group" aria-label="Vælg baggrundskort">
+            <button id="btn-map-osm" class="basemap-btn active" type="button">🗺️ OpenStreetMap</button>
+            <button id="btn-map-df-skaerm" class="basemap-btn" type="button" title="Dataforsyningen DK Skærmkort (kræver gratis token i Indstillinger)">
+              🇩🇰 DK Skærmkort
+            </button>
+            <button id="btn-map-aerial" class="basemap-btn" type="button" title="Luftfoto (Dataforsyningen Ortofoto med token, ellers Esri Satellit)">
+              🛰️ Luftfoto / Ortofoto
+            </button>
+          </div>
+          <div class="map-legend-inline">
+            <span><i class="dot dot-red"></i>Spærret</span>
+            <span><i class="dot dot-purple"></i>Direkte rute</span>
+            <span><i class="dot dot-orange"></i>Omkørsel</span>
+            <span><i class="dot dot-green"></i>Ikke berørt</span>
+          </div>
+        </div>
+        <div id="map" class="map-container" aria-label="Interaktivt kort"></div>
+      </section>
+    </main>
+
+    <!-- Settings modal (Dataforsyningen free token — ZERO AI keys!) -->
+    <dialog id="settings-dialog" class="modal">
+      <div class="modal-card">
+        <h3>⚙️ Kortlag &amp; Indstillinger (100 % uden AI)</h3>
+        <p class="muted">
+          Appen bruger <strong>ingen AI eller betalte API-nøgler</strong>. OpenStreetMap, DAWA, Overpass, OSRM, PDF.js, Tesseract.js OCR og Ruteplan virker alle gratis direkte i browseren.
+        </p>
+
+        <div class="field-group">
+          <label for="df-token-input"><strong>Dataforsyningen gratis token</strong> (valgfrit — til DK Skærmkort &amp; 12,5 cm Ortofoto)</label>
+          <input id="df-token-input" type="password" placeholder="Indsæt dit gratis token fra dataforsyningen.dk..." autocomplete="off" />
+          <p class="muted tiny-help">
+            Opret en gratis bruger på <a href="https://dataforsyningen.dk" target="_blank" rel="noopener noreferrer">dataforsyningen.dk</a> → Profil → Tokens. Tokenet gemmes kun lokalt i din browser. Uden token bruges OpenStreetMap og Esri Satellitfoto.
+          </p>
+        </div>
+
+        <div class="modal-actions">
+          <button id="btn-save-settings" class="btn btn-primary" type="button">Gem indstillinger</button>
+          <button id="btn-close-settings" class="btn btn-ghost" type="button">Luk</button>
+        </div>
+      </div>
+    </dialog>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
+      crossorigin=""
+    ></script>
+    <script type="module" src="app.js?v=20261230a"></script>
+  </body>
+</html>

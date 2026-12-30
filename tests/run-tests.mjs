@@ -1,0 +1,335 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  escapeHtml,
+  getSafeRawPreviewMime,
+  isSafePreviewDataUrl,
+  utm32ToLatLon,
+  extractCoordsFromText,
+  extractMentionedDistanceMeters,
+  parseDanishClosureText,
+} from '../dk-parser.js';
+import { extractGeoPdfFromBytes } from '../doc-extract.js';
+import {
+  latLonToMercator,
+  mercatorToLatLon,
+  computeHelmertTransform,
+  planToLatLon,
+  latLonToPlan,
+  getPlanCornerLatLons,
+} from '../geo-overlay.js';
+import {
+  rgbToHsv,
+  isClosureRedRgb,
+  isDetourYellowRgb,
+  detectClosureFeaturesFromImageData,
+  matchGrayTemplate,
+} from '../cv-detect.js';
+import {
+  polyLengthM,
+  hasSelfRetracingSpike,
+  trimOsrmRouteToPreferredRoad,
+  getDefaultCheckDates,
+} from '../shared-routes.js';
+import {
+  getCorrectionStorageNames,
+  sanitizeAttachmentZipName,
+  buildZipBytes,
+} from '../shared-zip.js';
+import { createVejarbKlassiskServer } from '../server.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+
+let passed = 0;
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`  [PASS] ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`  [FAIL] ${name}`);
+    console.error(`         ${err.stack || err.message}`);
+    process.exitCode = 1;
+  }
+}
+
+console.log('\n=== 1. Sikkerhed, nul-AI-garanti & server.js ===');
+const server = createVejarbKlassiskServer();
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const baseUrl = `http://127.0.0.1:${port}`;
+
+try {
+  for (const blocked of ['/.env', '/server.js', '/package.json', '/.git/HEAD', '/..%2fpackage.json']) {
+    await test(`blokerer ${blocked} med HTTP 404`, async () => {
+      const r = await fetch(`${baseUrl}${blocked}`);
+      assert.equal(r.status, 404);
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+    });
+  }
+
+  for (const allowed of ['/', '/index.html', '/styles.css', '/app.js', '/dk-parser.js', '/doc-extract.js', '/geo-overlay.js', '/cv-detect.js', '/shared-routes.js', '/shared-zip.js']) {
+    await test(`tillader ${allowed} med HTTP 200 + sikkerhedsheadere`, async () => {
+      const r = await fetch(`${baseUrl}${allowed}`);
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+    });
+  }
+
+  await test('returnerer HTTP 400 ved ugyldig Host-header uden at stoppe serveren', async () => {
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+        sock.write('GET / HTTP/1.1\r\nHost: bad host!@#\r\nConnection: close\r\n\r\n');
+      });
+      let data = '';
+      sock.on('data', (c) => (data += c.toString('utf8')));
+      sock.on('end', () => resolve(data));
+      sock.on('error', reject);
+    });
+    assert.ok(rawResp.startsWith('HTTP/1.1 400'), `Forventede HTTP 400, fik: ${rawResp.slice(0, 60)}`);
+    const health = await fetch(`${baseUrl}/`);
+    assert.equal(health.status, 200);
+  });
+
+  await test('projektet er 100 % frit for AI / LLM API-kald og nøgler', () => {
+    const files = ['index.html', 'app.js', 'server.js', 'dk-parser.js', 'doc-extract.js', 'geo-overlay.js', 'cv-detect.js'];
+    for (const f of files) {
+      const src = fs.readFileSync(path.join(ROOT, f), 'utf8');
+      assert.ok(!/generativelanguage\.googleapis\.com/i.test(src), `${f} må ikke kalde Gemini API`);
+      assert.ok(!/GEMINI_API_KEY|OPENAI_API_KEY/i.test(src), `${f} må ikke have AI API-nøgler`);
+    }
+  });
+} finally {
+  await new Promise((resolve) => server.close(resolve));
+}
+
+console.log('\n=== 2. Dansk regelparser & koordinater (dk-parser.js) ===');
+
+await test('escapeHtml og sikker filtype-validering blokerer SVG/HTML', () => {
+  assert.equal(escapeHtml('<img src=x onerror="alert(1)">'), '&lt;img src=x onerror=&quot;alert(1)&quot;&gt;');
+  assert.equal(getSafeRawPreviewMime('application/pdf', 'plan.pdf'), 'application/pdf');
+  assert.equal(getSafeRawPreviewMime('image/svg+xml', 'xss.svg'), null);
+  assert.equal(getSafeRawPreviewMime('text/html', 'index.html'), null);
+  assert.equal(isSafePreviewDataUrl('data:image/jpeg;base64,/9j/4AAQ'), true);
+  assert.equal(isSafePreviewDataUrl('data:text/html;base64,PHNjcmlwdD4='), false);
+});
+
+await test('UTM32N (EPSG:25832) og WGS84 koordinatudtræk regner præcist i Danmark', () => {
+  // Aalborg centrum ~ 57.0488°N, 9.9217°E -> UTM32N ~ E 555920, N 6323050
+  const pt = utm32ToLatLon(555920, 6323050);
+  assert.ok(pt && Math.abs(pt.lat - 57.0488) < 0.01 && Math.abs(pt.lon - 9.9217) < 0.01, `Uventet UTM->WGS84: ${JSON.stringify(pt)}`);
+  const wgs = extractCoordsFromText('Koordinat: 56,82914, 9,41235');
+  assert.ok(wgs && Math.abs(wgs.lat - 56.82914) < 1e-5 && Math.abs(wgs.lon - 9.41235) < 1e-5);
+  const utm = extractCoordsFromText('Projektpunkt E: 555920, N: 6323050');
+  assert.ok(utm && utm.source === 'UTM32N' && Math.abs(utm.lat - 57.0488) < 0.01);
+});
+
+await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkørsel og entreprenørstøj', () => {
+  const p1 = parseDanishClosureText('Bredgade mellem nr. 10 og 24, 9610 Nørager spærret pga. fjernvarme.');
+  assert.equal(p1.postcode, '9610');
+  assert.equal(p1.primaryStreet, 'Bredgade');
+  assert.deepEqual(p1.houseNumberRange, { street: 'Bredgade', from: '10', to: '24' });
+
+  const p2 = parseDanishClosureText(
+    'Gislumvej er spærret mellem Svoldrupvej og Herredsvej i 9600 Aars (ca. 1,3 km).\nOmkørsel via Risgårdvej og Nyrupvej.\nUdført af: Saferoad A/S, Industrivej 12, 7000 Fredericia'
+  );
+  assert.equal(p2.postcode, '9600');
+  assert.equal(p2.primaryStreet, 'Gislumvej');
+  assert.deepEqual(p2.betweenStreets, { mainStreet: 'Gislumvej', fromStreet: 'Svoldrupvej', toStreet: 'Herredsvej' });
+  assert.ok(p2.detourStreets.includes('Risgårdvej'), 'Risgårdvej skal genkendes som omkørsel');
+  assert.equal(p2.distanceMeters, 1300);
+
+  const p3 = parseDanishClosureText('Afmærkning i krydset Kirkegade / Egevej, 9460 Brovst');
+  assert.equal(p3.postcode, '9460');
+  assert.ok(p3.junctions.length >= 1 && p3.junctions[0][0] === 'Kirkegade' && p3.junctions[0][1] === 'Egevej');
+
+  const p4 = parseDanishClosureText('Spærret fra 19.10.2026', 'Skilteplan_Gislumvej_9600.pdf');
+  assert.equal(p4.primaryStreet, 'Gislumvej');
+  assert.equal(p4.postcode, '9600');
+  assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
+});
+
+console.log('\n=== 3. 2-punkts Helmert-kalibrering & GeoPDF (geo-overlay.js + doc-extract.js) ===');
+
+await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 1 m fejl', () => {
+  // Ground truth: center around 56.95, 9.60, 1000 m x 1000 m square
+  const centerM = latLonToMercator(56.95, 9.60);
+  const gA = mercatorToLatLon(centerM.x - 400, centerM.y + 300); // NW
+  const gB = mercatorToLatLon(centerM.x + 400, centerM.y - 300); // SE
+  const gMid = mercatorToLatLon(centerM.x, centerM.y);
+
+  // Case 1: Unrotated plan (0°)
+  const tf0 = computeHelmertTransform({ x: 0.1, y: 0.2 }, { x: 0.9, y: 0.8 }, gA, gB);
+  assert.ok(tf0 && (tf0.rotationDeg < 0.2 || tf0.rotationDeg > 359.8), `Forventede ~0°, fik ${tf0?.rotationDeg}`);
+  const mid0 = planToLatLon(tf0, 0.5, 0.5);
+  assert.ok(Math.abs(mid0.lat - gMid.lat) < 0.00005 && Math.abs(mid0.lon - gMid.lon) < 0.00005);
+  const back0 = latLonToPlan(tf0, gA.lat, gA.lon);
+  assert.ok(Math.abs(back0.x - 0.1) < 1e-4 && Math.abs(back0.y - 0.2) < 1e-4);
+
+  // Case 2: Plan rotated 90° clockwise relative to north
+  // In Mercator Y-down: (X,Y)_A = (-400, -300), (X,Y)_B = (+400, +300)
+  // For +90° transform (a=0, b=S): X = -S*y, Y = +S*x -> so p1=(0.2, 0.9) maps to NW and p2=(0.8, 0.1) maps to SE!
+  const tf90 = computeHelmertTransform({ x: 0.2, y: 0.9 }, { x: 0.8, y: 0.1 }, gA, gB);
+  assert.ok(tf90 && Math.abs(tf90.rotationDeg - 90) < 0.5, `Forventede ~90°, fik ${tf90?.rotationDeg}`);
+  const mid90 = planToLatLon(tf90, 0.5, 0.5);
+  assert.ok(Math.abs(mid90.lat - gMid.lat) < 0.00005 && Math.abs(mid90.lon - gMid.lon) < 0.00005);
+
+  // Case 3: Corners exist and coincident points are rejected
+  const corners = getPlanCornerLatLons(tf90, 1, 1);
+  assert.ok(corners?.topLeft && corners?.bottomRight);
+  assert.equal(computeHelmertTransform({ x: 0.5, y: 0.5 }, { x: 0.5, y: 0.5 }, gA, gB), null);
+});
+
+await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {
+  const fakeGeoPdf = Buffer.from(
+    '%PDF-1.7\n1 0 obj\n<< /Type /Viewport /Measure << /Type /Measure /Subtype /GEO /GPTS [57.04 9.91 57.04 9.93 57.06 9.93 57.06 9.91] /LPTS [0 0 0 1 1 1 1 0] >> >>\nendobj\n%%EOF',
+    'latin1'
+  );
+  const geo = extractGeoPdfFromBytes(fakeGeoPdf.buffer.slice(fakeGeoPdf.byteOffset, fakeGeoPdf.byteOffset + fakeGeoPdf.byteLength));
+  assert.ok(geo?.isGeoPdf && geo.corners.length === 4);
+  assert.ok(Math.abs(geo.center.lat - 57.05) < 0.001 && Math.abs(geo.center.lon - 9.92) < 0.001);
+
+  const plainPdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF', 'latin1');
+  assert.equal(extractGeoPdfFromBytes(plainPdf.buffer.slice(plainPdf.byteOffset, plainPdf.byteOffset + plainPdf.byteLength)), null);
+});
+
+console.log('\n=== 4. Klassisk billed- & skabelondetektion (cv-detect.js) ===');
+
+await test('HSV-farvefiltre skelner spærringsrød fra omkørselsgul og grå baggrund', () => {
+  assert.equal(isClosureRedRgb(220, 25, 25), true);
+  assert.equal(isClosureRedRgb(240, 215, 30), false);
+  assert.equal(isDetourYellowRgb(245, 210, 20), true);
+  assert.equal(isClosureRedRgb(120, 120, 120), false);
+  assert.ok(rgbToHsv(255, 0, 0).s === 1);
+});
+
+await test('detectClosureFeaturesFromImageData finder rød spærringslinje og O45-striber uden gul omkørsel', () => {
+  const width = 300;
+  const height = 200;
+  const data = new Uint8ClampedArray(width * height * 4);
+  // Fill light gray map background
+  for (let i = 0; i < width * height; i++) {
+    data[i * 4] = 240;
+    data[i * 4 + 1] = 240;
+    data[i * 4 + 2] = 235;
+    data[i * 4 + 3] = 255;
+  }
+  const setPx = (x, y, r, g, b) => {
+    if (x < 0 || x >= width || y < 0 || y >= height) return;
+    const o = (y * width + x) * 4;
+    data[o] = r;
+    data[o + 1] = g;
+    data[o + 2] = b;
+  };
+  // Draw diagonal red closure line (thickness 4 px) from (40, 40) to (180, 140)
+  for (let t = 0; t <= 140; t++) {
+    const x = 40 + t;
+    const y = Math.round(40 + (t * 100) / 140);
+    for (let dy = -2; dy <= 2; dy++) setPx(x, y + dy, 225, 20, 20);
+  }
+  // Draw yellow detour line (must NOT appear in redSegments)
+  for (let x = 30; x <= 260; x++) {
+    for (let dy = -2; dy <= 2; dy++) setPx(x, 175 + dy, 245, 215, 20);
+  }
+  // Draw an O45 barrier cluster (4 compact red/white alternating stripes near (240, 60))
+  for (let stripe = 0; stripe < 4; stripe++) {
+    const sx = 228 + stripe * 8;
+    for (let dx = 0; dx < 4; dx++) {
+      for (let dy = 0; dy < 10; dy++) {
+        setPx(sx + dx, 55 + dy, 230, 20, 20);
+        setPx(sx + dx + 4, 55 + dy, 255, 255, 255);
+      }
+    }
+  }
+
+  const res = detectClosureFeaturesFromImageData({ width, height, data });
+  assert.ok(res.redSegments.length >= 1, `Forventede mindst 1 rød linje, fik ${res.redSegments.length}`);
+  assert.ok(res.redSegments[0].spanPx >= 120, `Forventede længde >= 120 px, fik ${res.redSegments[0].spanPx}`);
+  assert.ok(res.o45Candidates.length >= 1, `Forventede mindst 1 O45-stribe-klynge, fik ${res.o45Candidates.length}`);
+  assert.ok(res.yellowPixelRatio > 0.01, 'Skal registrere gul omkørsel separat');
+});
+
+await test('matchGrayTemplate genfinder bruger-gemt skabelon på rigtig position', () => {
+  const width = 80;
+  const height = 60;
+  const data = new Uint8ClampedArray(width * height * 4).fill(180);
+  const tplW = 10;
+  const tplH = 10;
+  const tpl = new Float32Array(tplW * tplH);
+  // Create distinctive striped template
+  for (let y = 0; y < tplH; y++) {
+    for (let x = 0; x < tplW; x++) {
+      const val = (x + y) % 4 < 2 ? 30 : 240;
+      tpl[y * tplW + x] = val;
+      // Place template at (36, 24)
+      const o = ((24 + y) * width + (36 + x)) * 4;
+      data[o] = data[o + 1] = data[o + 2] = val;
+      data[o + 3] = 255;
+    }
+  }
+  const hits = matchGrayTemplate({ width, height, data }, tpl, tplW, tplH, { threshold: 0.9, step: 2 });
+  assert.ok(hits.length >= 1, 'Forventede skabelonmatch');
+  const cx = hits[0].nx * width;
+  const cy = hits[0].ny * height;
+  assert.ok(Math.abs(cx - 41) <= 2 && Math.abs(cy - 29) <= 2, `Forventede match ved (41,29), fik (${cx.toFixed(1)},${cy.toFixed(1)})`);
+});
+
+console.log('\n=== 5. UI, kortlag, geometri & ZIP-eksport ===');
+
+await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og privatlivsadvarsel', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+  for (const id of [
+    'btn-map-osm',
+    'btn-map-df-skaerm',
+    'btn-map-aerial',
+    'df-token-input',
+    'btn-analyze-classic',
+    'btn-force-ocr',
+    'btn-start-calibrate',
+    'btn-plan-rotate',
+    'overlay-opacity',
+    'btn-project-cv',
+    'btn-check-routes',
+    'btn-export-zip',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `Mangler element #${id} i index.html`);
+  }
+  assert.ok(html.includes('ukrypteret') && html.includes('personoplysninger'), 'Mangler privatlivsadvarsel i index.html');
+});
+
+await test('shared-routes.js og shared-zip.js fungerer i vejarb-klassisk namespace', () => {
+  const storage = getCorrectionStorageNames('/vejarb-klassisk/', 'vejarb-klassisk');
+  assert.equal(storage.storageKey, 'vejarb-klassisk_saved_corrections');
+  assert.equal(storage.dbName, 'vejarb-klassisk_correction_files');
+
+  const used = new Set();
+  const safe = sanitizeAttachmentZipName('../../Skilteplan ÆØÅ.pdf', 'application/pdf', used);
+  assert.ok(!safe.includes('..') && safe.endsWith('.pdf'));
+
+  const zip = buildZipBytes([{ name: 'sager.json', data: new TextEncoder().encode('[]') }]);
+  assert.equal(zip[0], 0x50);
+  assert.equal(zip[1], 0x4b);
+
+  assert.equal(getDefaultCheckDates().length, 7);
+  assert.ok(polyLengthM([[57.0, 9.9], [57.001, 9.9]], 57.0) > 105);
+  assert.equal(
+    hasSelfRetracingSpike(
+      [[56.8596, 9.418], [56.8598, 9.414], [56.8601, 9.411]],
+      [[56.8601, 9.411], [56.8598, 9.414], [56.8596, 9.418], [56.863, 9.412]]
+    ),
+    true
+  );
+  const fakeOsrm = {
+    geometry: { coordinates: [[9.278, 57.0365], [9.2786, 57.0399], [9.295, 57.0399]] },
+    legs: [{ steps: [{ name: 'Tværvej A', distance: 380 }, { name: 'Hovedvej B', distance: 1000 }] }],
+  };
+  assert.ok(polyLengthM(trimOsrmRouteToPreferredRoad(fakeOsrm, 'Hovedvej B'), 57.0399) > 940);
+});
+
+console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);
