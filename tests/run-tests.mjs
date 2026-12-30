@@ -192,6 +192,8 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.equal(matchPlaceNameInText('Rebild Kommune', 'risevej vester hornu'), 0);
   const pMulti = parseDanishClosureText('Nørregade\nJohs. Nielsens Vej\nDr. Ingrids Vej\nSøvej');
   assert.ok(pMulti.streetCandidates.includes('Johs. Nielsens Vej') && pMulti.streetCandidates.includes('Dr. Ingrids Vej'), 'Skal fange danske flerords-personvejnavne');
+  assert.equal(parseDanishClosureText('Idrætsvej 1072 fejl').postcode, '', 'Nøgent 1000-1799 OCR-tal uden København må ikke tolkes som postnummer');
+  assert.equal(parseDanishClosureText('Bredgade, 1072 København K').postcode, '1072', 'Ægte københavnsk postnummer med bynavn skal bevares');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {

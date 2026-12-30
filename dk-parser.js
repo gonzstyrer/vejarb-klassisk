@@ -274,7 +274,7 @@ function stripContractorLines(text) {
   return joined.length >= 12 ? joined : String(text || '');
 }
 
-function extractPostcodesWithCities(text) {
+function extractPostcodesWithCities(text, { fromFilename = false } = {}) {
   const out = [];
   const seen = new Set();
   // Strip scale ratios ("1 : 5000", "1:7500"), 8-digit phone numbers ("9776 2206"), and project/grave IDs before scanning postcodes
@@ -300,6 +300,8 @@ function extractPostcodesWithCities(text) {
     const stopCity = /^(?:og|eller|til|fra|ved|i|på|med|for|af|den|det|kl|ca|kr|m|km|del|etape|rev|bilag|uge|stk|skt)$/i;
     const city = cityRaw && !stopCity.test(firstWord) ? normalizeStreetToken(cityRaw) : '';
     if (code === 2000 && !/frederiksberg/i.test(city)) continue;
+    // Inner Copenhagen single-street postcodes (1000..1799) collide constantly with OCR numbers/IDs unless paired with "København" or in filename
+    if (code >= 1000 && code <= 1799 && !fromFilename && !/k[øo]benhavn/i.test(city)) continue;
     const key = String(code);
     if (!seen.has(key)) {
       seen.add(key);
@@ -325,7 +327,7 @@ function extractFileNameHints(fileName) {
   // Capitalize standalone lowercase tokens (e.g. "randersvej.pdf" -> "Randersvej") so street matching works regardless of filename casing
   const titleized = base.replace(/(?<![A-Za-zÆØÅæøå0-9])([a-zæøå])([a-zæøå]{3,})/g, (_, a, b) => a.toUpperCase() + b);
   const streets = [];
-  const postcodes = extractPostcodesWithCities(titleized);
+  const postcodes = extractPostcodesWithCities(titleized, { fromFilename: true });
   for (const m of titleized.matchAll(STREET_WORD_RE)) {
     const candidate = normalizeStreetToken(m[1]);
     if (!isLikelyNoiseStreet(candidate)) streets.push(candidate);
@@ -1693,16 +1695,24 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     muniAnchor = mHits[0] || (await nominatimSearchDk(`${municipality}, Danmark`, 3))[0] || null;
   }
 
-  // Resolve postcode anchor strictly when postcode is given (prevents e.g. 9520 falling back to 9240 Aalborg!)
+  // Resolve postcode anchor strictly when postcode is given (verifies the 4-digit number is an actual Danish postcode!)
   let postcodeAnchor = null;
   if (postcode) {
-    const pcHits = await photonSearchDk(`${postcode} Danmark`, 2);
-    const pcHit = pcHits[0] || (await nominatimSearchDk(`${postcode}, Danmark`, 2))[0] || null;
-    if (pcHit && muniAnchor && distMetersSimple(pcHit, muniAnchor) > 65000) {
+    const pcHits = await photonSearchDk(`${postcode} Danmark`, 4);
+    let pcHit = pcHits.find((h) => h.postcode === postcode) || null;
+    if (!pcHit) {
+      const nomPcHits = await nominatimSearchDk(`${postcode}, Danmark`, 4);
+      pcHit = nomPcHits.find((h) => h.postcode === postcode) || null;
+    }
+    if (!pcHit) {
+      // 4-digit number (e.g. 9306, 1688, 3710) is NOT a valid Danish postcode in OSM -> discard so it never hijacks lookup!
+      postcode = '';
+      if (parsed.postcodes?.[0]?.city && city === parsed.postcodes[0].city) city = '';
+    } else if (muniAnchor && distMetersSimple(pcHit, muniAnchor) > 65000) {
       // Cross-check failed: 4-digit number is > 65 km from named municipality (e.g. municipal road code) -> discard!
       postcode = '';
       city = '';
-    } else if (pcHit) {
+    } else {
       postcodeAnchor = pcHit;
       if (!city && pcHit.city) city = pcHit.city;
     }
@@ -1789,7 +1799,30 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     }
   }
 
-  // Strategy 3: Single house number (respects regionId and multi-street context when no postcode/city is given!)
+  // Strategy 3: Direct GPS / UTM coordinates found in document (e.g. GIS/Skilteplanen title block) —
+  // runs BEFORE ambiguous singleHouseNumber so an OCR stray digit after a road name can never override exact embedded coordinates!
+  if (parsed.coords) {
+    const snapCands = [primaryStreet, ...parsed.streetCandidates].filter(Boolean);
+    const snapped = snapCands.length ? await snapCoordToNamedRoadOsm(parsed.coords, snapCands, 450) : null;
+    if (snapped) {
+      result.method = `Indlejret koordinat (${parsed.coords.source}) + OSM-vejsnap`;
+      result.confidence = 'high';
+      result.primaryStreet = snapped.roadName || primaryStreet;
+      result.center = { lat: snapped.lat, lon: snapped.lon };
+      result.labels = [`${snapped.roadName} (${snapped.lat}, ${snapped.lon})`];
+      if (Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+        result.endpoints = snapped.segment;
+      }
+      return result;
+    }
+    result.method = `Indlejret koordinat (${parsed.coords.source})`;
+    result.confidence = 'medium';
+    result.center = { lat: parsed.coords.lat, lon: parsed.coords.lon };
+    result.labels = [`${parsed.coords.lat}, ${parsed.coords.lon}`];
+    return result;
+  }
+
+  // Strategy 4: Single house number (respects regionId and multi-street context when no postcode/city is given!)
   if (parsed.singleHouseNumber) {
     const st = primaryStreet || parsed.singleHouseNumber.street;
     let hPostcode = postcode;
@@ -1820,7 +1853,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     }
   }
 
-  // Strategy 4: Explicit street intersection (e.g. "Kirkegade / Egevej" or "Aalborgvej / Tvoruphøjevej")
+  // Strategy 5: Explicit street intersection (e.g. "Kirkegade / Egevej" or "Aalborgvej / Tvoruphøjevej")
   if (parsed.junctions?.length) {
     const [nameA, nameB] = parsed.junctions[0];
     report(`Finder krydset ${nameA} & ${nameB} i OpenStreetMap...`);
@@ -1861,28 +1894,6 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
         return result;
       }
     }
-  }
-
-  // Strategy 5: Direct GPS / UTM coordinates found in document — snap onto closest matching named road in OSM!
-  if (parsed.coords) {
-    const snapCands = [primaryStreet, ...parsed.streetCandidates].filter(Boolean);
-    const snapped = snapCands.length ? await snapCoordToNamedRoadOsm(parsed.coords, snapCands, 350) : null;
-    if (snapped) {
-      result.method = `Indlejret koordinat (${parsed.coords.source}) + OSM-vejsnap`;
-      result.confidence = 'high';
-      result.primaryStreet = snapped.roadName || primaryStreet;
-      result.center = { lat: snapped.lat, lon: snapped.lon };
-      result.labels = [`${snapped.roadName} (${snapped.lat}, ${snapped.lon})`];
-      if (Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
-        result.endpoints = snapped.segment;
-      }
-      return result;
-    }
-    result.method = `Indlejret koordinat (${parsed.coords.source})`;
-    result.confidence = 'medium';
-    result.center = { lat: parsed.coords.lat, lon: parsed.coords.lon };
-    result.labels = [`${parsed.coords.lat}, ${parsed.coords.lon}`];
-    return result;
   }
 
   // Strategy 6: Street center via Photon/Nominatim with postcode, municipality, region & multi-street triangulation!
