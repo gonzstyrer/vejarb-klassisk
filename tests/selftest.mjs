@@ -40,6 +40,8 @@ const filterIdx = args.indexOf('--filter');
 const FILTER = filterIdx >= 0 ? String(args[filterIdx + 1] || '').toLowerCase() : '';
 const limitIdx = args.indexOf('--limit');
 const LIMIT = limitIdx >= 0 ? Math.max(1, Number(args[limitIdx + 1]) || 999) : 999;
+const regionIdx = args.indexOf('--region');
+const REGION = regionIdx >= 0 ? String(args[regionIdx + 1] || 'nordjylland').toLowerCase() : 'nordjylland';
 
 function collectFilesRecursive(dir) {
   const out = [];
@@ -196,7 +198,7 @@ async function runSingleCase(rec, matchedFile) {
   pred.municipality = parsed.municipality;
 
   if (!OFFLINE) {
-    const resolved = await resolveClosureWithOpenGeo(parsed);
+    const resolved = await resolveClosureWithOpenGeo(parsed, { regionId: REGION });
     pred.method = resolved.method;
     pred.primaryStreet = resolved.primaryStreet || pred.primaryStreet;
     pred.postcode = resolved.postcode || pred.postcode;
@@ -266,7 +268,7 @@ async function main() {
   }
   selected = selected.slice(0, LIMIT);
 
-  const mode = OFFLINE ? 'offline' : USE_OCR ? 'live + OCR + CV' : USE_CV ? 'live + CV' : 'live';
+  const mode = `${OFFLINE ? 'offline' : USE_OCR ? 'live + OCR + CV' : USE_CV ? 'live + CV' : 'live'} · region=${REGION}`;
   console.log(`\n=== vejarb-klassisk SELVTEST (${selected.length} sager · tilstand: ${mode}) ===\n`);
 
   const results = [];

@@ -8,7 +8,7 @@ import {
   resolveClosureWithOpenGeo,
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
-} from './dk-parser.js?v=20261230f';
+} from './dk-parser.js?v=20261230g';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
@@ -37,6 +37,7 @@ import {
 } from './shared-zip.js?v=20261230a';
 
 const DF_TOKEN_STORAGE = 'vejarb_klassisk_df_token';
+const REGION_STORAGE = 'vejarb_klassisk_region';
 const THEME_STORAGE = 'vejarb_klassisk_theme';
 const MAX_PLANS = 6;
 const MAX_SAVED_CASES = 100;
@@ -118,6 +119,10 @@ let currentBaseLayer = null;
 
 function getDataforsyningenToken() {
   return (localStorage.getItem(DF_TOKEN_STORAGE) || '').trim();
+}
+
+function getPreferredRegion() {
+  return localStorage.getItem(REGION_STORAGE) || 'nordjylland';
 }
 
 function buildBasemapLayer(mode) {
@@ -1316,9 +1321,10 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
     const parsed = parseDanishClosureText(combinedText, active?.fileName || '');
     state.lastParsed = parsed;
 
-    // Step D: OpenStreetMap (Photon + Nominatim + Overpass) resolution with multi-street triangulation
+    // Step D: OpenStreetMap (Photon + Nominatim + Overpass) resolution with postcode/municipality/region triangulation
     const resolved = await resolveClosureWithOpenGeo(parsed, {
       onProgress: (m) => setStatus(m),
+      regionId: getPreferredRegion(),
     });
     state.lastResolved = resolved;
 
@@ -1454,7 +1460,7 @@ async function runDawaSearchAutocomplete(query) {
     return;
   }
   try {
-    const items = await searchDanishAutocomplete(q, 7);
+    const items = await searchDanishAutocomplete(q, 7, { regionId: getPreferredRegion() });
     if (!items.length) {
       box.classList.add('hidden');
       return;
@@ -1798,6 +1804,8 @@ async function exportSavedCasesZip() {
 function openSettingsDialog() {
   const input = $('df-token-input');
   if (input) input.value = getDataforsyningenToken();
+  const regSel = $('region-select');
+  if (regSel) regSel.value = getPreferredRegion();
   $('settings-dialog')?.showModal();
 }
 
@@ -1807,13 +1815,15 @@ $('btn-save-settings')?.addEventListener('click', () => {
   const token = ($('df-token-input')?.value || '').trim();
   if (token) localStorage.setItem(DF_TOKEN_STORAGE, token);
   else localStorage.removeItem(DF_TOKEN_STORAGE);
+  const regVal = $('region-select')?.value || 'nordjylland';
+  localStorage.setItem(REGION_STORAGE, regVal);
   $('settings-dialog')?.close();
   // Refresh active basemap so new token takes effect immediately
   setBasemap(state.activeBasemap);
   setStatus(
     token
-      ? 'Dataforsyningen-token gemt lokalt — DK Skærmkort og 12,5 cm Ortofoto er nu klar!'
-      : 'Dataforsyningen-token fjernet — bruger OpenStreetMap og Esri Satellitfoto.'
+      ? 'Indstillinger gemt lokalt (inkl. søgeområde og Dataforsyningen-token).'
+      : 'Indstillinger gemt lokalt (søgeområde opdateret).'
   );
 });
 

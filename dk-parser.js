@@ -4,6 +4,52 @@ const PHOTON_BASE = 'https://photon.komoot.io/api/';
 const NOMINATIM_BASE = 'https://nominatim.openstreetmap.org/search';
 const DK_BBOX = '7.8,54.4,15.5,58.0';
 
+export const SEARCH_REGIONS = {
+  dk: {
+    id: 'dk',
+    label: 'Hele Danmark',
+    bbox: [7.8, 54.4, 15.5, 58.0],
+    center: null,
+  },
+  nordjylland: {
+    id: 'nordjylland',
+    label: 'Nordjylland (NT)',
+    bbox: [8.15, 56.55, 11.25, 57.78],
+    center: { lat: 57.05, lon: 9.85 },
+  },
+  midtjylland: {
+    id: 'midtjylland',
+    label: 'Midtjylland (Midttrafik)',
+    bbox: [8.05, 55.65, 10.95, 56.75],
+    center: { lat: 56.16, lon: 9.55 },
+  },
+  syddanmark: {
+    id: 'syddanmark',
+    label: 'Syddanmark (Sydtrafik / FynBus)',
+    bbox: [8.05, 54.72, 10.95, 55.85],
+    center: { lat: 55.35, lon: 9.45 },
+  },
+  sjaelland: {
+    id: 'sjaelland',
+    label: 'Sjælland (Movia)',
+    bbox: [10.85, 54.55, 12.65, 56.05],
+    center: { lat: 55.35, lon: 11.75 },
+  },
+  hovedstaden: {
+    id: 'hovedstaden',
+    label: 'Hovedstaden (Movia / BAT)',
+    bbox: [11.8, 55.5, 15.2, 56.18],
+    center: { lat: 55.72, lon: 12.48 },
+  },
+};
+
+export function isPointInRegion(pt, regionId = 'dk') {
+  const reg = SEARCH_REGIONS[regionId];
+  if (!reg || reg.id === 'dk' || !pt) return true;
+  const [minLon, minLat, maxLon, maxLat] = reg.bbox;
+  return pt.lat >= minLat && pt.lat <= maxLat && pt.lon >= minLon && pt.lon <= maxLon;
+}
+
 export function escapeHtml(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -205,7 +251,7 @@ function stripContractorLines(text) {
   const lines = String(text || '').split(/\r?\n/);
   const kept = [];
   const contractorRe =
-    /\b(?:udført af|entreprenør|rådgiver|bygherre|cvr|tlf\.?|telefon|e-?mail|www\.|saferoad|ncc|arkil|munck|colas|peab|ramboell|rambøll|cowi|niras|sweco|a\/s|aps)\b/i;
+    /\b(?:udført af|entreprenør|rådgiver|bygherre|cvr|tlf\.?|telefon|mobil|e-?mail|mail\.?:|www\.|kontaktperson|vores reference|jeres reference|park og trafik|vej og park|teknik og miljø|saferoad|ncc|arkil|munck|colas|peab|ramboell|rambøll|cowi|niras|sweco|a\/s|aps)\b/i;
   for (const line of lines) {
     if (contractorRe.test(line)) continue;
     kept.push(line);
@@ -217,7 +263,11 @@ function stripContractorLines(text) {
 function extractPostcodesWithCities(text) {
   const out = [];
   const seen = new Set();
-  const s = String(text || '');
+  // Strip scale ratios ("1 : 5000", "1:7500"), 8-digit phone numbers ("9776 2206"), and project/grave IDs before scanning postcodes
+  const s = String(text || '')
+    .replace(/\b1\s*:\s*\d{3,5}\b/g, ' ')
+    .replace(/(?:tlf\.?|telefon|mobil|fax|cvr|graveområde|sagsnr\.?|ref\.?|id)\s*[:.]?\s*[\d\s\-]{4,14}/gi, ' ')
+    .replace(/\b\d{4}[ \t]+\d{4}\b/g, ' ');
   // Match Danish postcode 1000..9990 optionally followed on the SAME LINE by a Danish city name (Title Case or ALL CAPS)
   const re =
     /(?:^|[^\d.,:-])([1-9]\d{3})(?!\d)(?:[ \t]+([A-ZÆØÅ][A-Za-zÆØÅæøåéüö\-]+(?:[ \t]+[A-ZÆØÅ][A-Za-zÆØÅæøåéüö\-]+)?))?(?![.,]\d)/g;
@@ -250,19 +300,35 @@ function extractPostcodesWithCities(text) {
 
 function extractFileNameHints(fileName) {
   const base = String(fileName || '')
+    .replace(/\s*\(\+\d+\s*kort\)\s*/gi, ' ')
     .replace(/\.[^.]+$/, '')
     .replace(/[_]+/g, ' ')
     .replace(/\(\d+\)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!base) return { streets: [], postcodes: [] };
+  if (!base) return { streets: [], postcodes: [], placeWords: [] };
+
+  // Capitalize standalone lowercase tokens (e.g. "randersvej.pdf" -> "Randersvej") so street matching works regardless of filename casing
+  const titleized = base.replace(/(?<![A-Za-zÆØÅæøå0-9])([a-zæøå])([a-zæøå]{3,})/g, (_, a, b) => a.toUpperCase() + b);
   const streets = [];
-  const postcodes = extractPostcodesWithCities(base);
-  for (const m of base.matchAll(STREET_WORD_RE)) {
+  const postcodes = extractPostcodesWithCities(titleized);
+  for (const m of titleized.matchAll(STREET_WORD_RE)) {
     const candidate = normalizeStreetToken(m[1]);
     if (!isLikelyNoiseStreet(candidate)) streets.push(candidate);
   }
-  return { streets: [...new Set(streets)], postcodes };
+  // Extract non-street place words from filename (e.g. "Hadsund", "Hobro", "Gatten", "Fjerritslev", "Aabybro")
+  const fnStop =
+    /^(?:skilteplan|afmærkning|afmaerkning|afmærkningsplan|omkørsel|omkoersel|omkørselsplan|tilladelse|spærring|spaerring|spærret|spaerret|etape|del|bilag|tegning|oversigt|trafikudmelding|rev|indsat|billede|kort|cykelløb|by|night|samt|grønt|groent|område|omraade|mellem|fra|til|og|af|ved|i|på|med|busruter|afspærring|afspaerring|pdf|png|jpg)$/i;
+  const streetSet = new Set(streets.map((s) => s.toLowerCase()));
+  const placeWords = [];
+  for (const tok of titleized.split(/[\s,\-/–]+/)) {
+    const clean = tok.replace(/^[^A-Za-zÆØÅæøå]+|[^A-Za-zÆØÅæøå]+$/g, '');
+    if (clean.length < 4 || /^\d+$/.test(clean)) continue;
+    if (fnStop.test(clean)) continue;
+    if (streetSet.has(clean.toLowerCase()) || STRICT_ROAD_SUFFIX_RE.test(clean)) continue;
+    placeWords.push(clean);
+  }
+  return { streets: [...new Set(streets)], postcodes, placeWords: [...new Set(placeWords)] };
 }
 
 export function parseDanishClosureText(rawText, fileName = '') {
@@ -273,9 +339,15 @@ export function parseDanishClosureText(rawText, fileName = '') {
   const coords = extractCoordsFromText(original);
   const distanceMeters = extractMentionedDistanceMeters(original);
 
-  let postcodes = extractPostcodesWithCities(filtered);
-  if (!postcodes.length && fnHints.postcodes.length) postcodes = fnHints.postcodes;
+  // Prefer explicit filename postcode/city when present (avoids municipal letterhead postcodes like 9510 Arden on a Hadsund permit!)
+  let postcodes = fnHints.postcodes.length ? fnHints.postcodes : extractPostcodesWithCities(filtered);
   if (!postcodes.length) postcodes = extractPostcodesWithCities(original);
+  const fnCityHint = fnHints.placeWords?.[0] || '';
+  // If filename specifies a different city than the letterhead postcode (e.g. "Storegade, Hadsund" vs letterhead "9510 Arden"),
+  // prefer the filename city and drop the conflicting letterhead postcode!
+  if (fnCityHint && postcodes.length && postcodes[0].city && postcodes[0].city.toLowerCase() !== fnCityHint.toLowerCase() && !fnHints.postcodes.length) {
+    postcodes = [];
+  }
 
   // Match Danish municipality in either Title Case or ALL CAPS ("MORSØ KOMMUNE", "Rebild Kommune")
   const muniMatch = original.match(/\b([A-ZÆØÅ][A-Za-zÆØÅæøå\-]+(?:[ \t]+[A-ZÆØÅ][A-Za-zÆØÅæøå\-]+)?)[ \t]+Kommune\b/i);
@@ -395,9 +467,9 @@ export function parseDanishClosureText(rawText, fileName = '') {
   };
 
   if (houseNumberRange?.street) addStreet(houseNumberRange.street, 8);
-  if (singleHouseNumber?.street) addStreet(singleHouseNumber.street, 6);
+  if (singleHouseNumber?.street) addStreet(singleHouseNumber.street, 4);
   if (betweenStreets?.mainStreet) addStreet(betweenStreets.mainStreet, 8);
-  for (const s of fnHints.streets) addStreet(s, 5);
+  for (const s of fnHints.streets) addStreet(s, 9);
 
   const labelRe = /(?:spærret\s+vej|adresse|vejnavn|vej|strækning|sted|projekt|omkørsel\s*[-–:])\s*([^\n]+)/gi;
   for (const lm of filtered.matchAll(labelRe)) {
@@ -434,6 +506,7 @@ export function parseDanishClosureText(rawText, fileName = '') {
   const primaryStreet =
     houseNumberRange?.street ||
     betweenStreets?.mainStreet ||
+    fnHints.streets[0] ||
     singleHouseNumber?.street ||
     streetCandidates.find((s) => !detourSet.has(s.toLowerCase())) ||
     streetCandidates[0] ||
@@ -444,7 +517,7 @@ export function parseDanishClosureText(rawText, fileName = '') {
     streetCandidates: streetCandidates.slice(0, 12),
     postcodes,
     postcode: postcodes[0]?.postcode || '',
-    city: postcodes[0]?.city || '',
+    city: postcodes[0]?.city || fnCityHint || '',
     municipality,
     houseNumberRange,
     singleHouseNumber,
@@ -578,16 +651,18 @@ function normalizePhotonFeature(feat) {
   };
 }
 
-export async function photonSearchDk(query, limit = 8) {
+export async function photonSearchDk(query, limit = 8, { regionId = 'dk' } = {}) {
   const q = String(query || '').trim();
   if (!q) return [];
-  const url = `${PHOTON_BASE}?q=${encodeURIComponent(q)}&limit=${limit}&bbox=${DK_BBOX}`;
+  const reg = SEARCH_REGIONS[regionId];
+  const bbox = reg ? reg.bbox.join(',') : DK_BBOX;
+  const url = `${PHOTON_BASE}?q=${encodeURIComponent(q)}&limit=${limit}&bbox=${bbox}`;
   const data = await fetchJsonSafe(url);
   if (!Array.isArray(data?.features)) return [];
   return data.features.map(normalizePhotonFeature).filter(Boolean);
 }
 
-export async function nominatimSearchDk(query, limit = 5) {
+export async function nominatimSearchDk(query, limit = 5, { regionId = 'dk', bounded = false } = {}) {
   const q = String(query || '').trim();
   if (!q) return [];
   const params = new URLSearchParams({
@@ -597,6 +672,13 @@ export async function nominatimSearchDk(query, limit = 5) {
     limit: String(limit),
     q,
   });
+  const reg = SEARCH_REGIONS[regionId];
+  if (reg && reg.id !== 'dk') {
+    const [minLon, minLat, maxLon, maxLat] = reg.bbox;
+    // Nominatim viewbox format is left,top,right,bottom (minLon,maxLat,maxLon,minLat)
+    params.set('viewbox', `${minLon},${maxLat},${maxLon},${minLat}`);
+    if (bounded) params.set('bounded', '1');
+  }
   const data = await fetchJsonSafe(`${NOMINATIM_BASE}?${params.toString()}`);
   if (!Array.isArray(data)) return [];
   return data
@@ -624,11 +706,11 @@ export async function nominatimSearchDk(query, limit = 5) {
 }
 
 // Fast live autocomplete for search box (Photon first, Nominatim fallback — 0 tokens, 0 401s)
-export async function searchDanishAutocomplete(query, limit = 7) {
+export async function searchDanishAutocomplete(query, limit = 7, { regionId = 'dk' } = {}) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
-  let hits = await photonSearchDk(q, limit);
-  if (!hits.length) hits = await nominatimSearchDk(q, limit);
+  let hits = await photonSearchDk(q, limit, { regionId });
+  if (!hits.length) hits = await nominatimSearchDk(q, limit, { regionId });
   // Deduplicate by label
   const seen = new Set();
   return hits.filter((h) => {
@@ -637,6 +719,18 @@ export async function searchDanishAutocomplete(query, limit = 7) {
     seen.add(k);
     return true;
   });
+}
+
+// Generate Danish ASCII->UTF8 spelling variant (e.g. "Solgaardsvej" -> "Solgårdsvej", "Stjernevaenget" -> "Stjernevænget")
+function danishAsciiSpellingVariant(s) {
+  const alt = String(s || '')
+    .replace(/aa/g, 'å')
+    .replace(/Aa/g, 'Å')
+    .replace(/ae/g, 'æ')
+    .replace(/Ae/g, 'Æ')
+    .replace(/oe/g, 'ø')
+    .replace(/Oe/g, 'Ø');
+  return alt !== s ? alt : '';
 }
 
 function filterByPostcode(hits, postcode) {
@@ -664,28 +758,49 @@ export async function lookupHouseAddress(streetName, houseNo, { postcode = '', c
   return best || null;
 }
 
-// Multi-street geographic triangulation: when postcode is missing (or municipality is given), pick the street
-// match closest to the municipality anchor and surrounded by the most other street names / city words on the plan!
+// Multi-street geographic triangulation: respects explicit postcode/municipality first;
+// when neither is present, prefers matches inside preferredRegion (e.g. Nordjylland / NT) and surrounded by plan neighbors!
 export async function lookupStreetDisambiguated(
   primaryStreet,
   otherStreets = [],
-  { postcode = '', city = '', municipality = '', muniAnchor = null, rawText = '' } = {}
+  { postcode = '', city = '', municipality = '', muniAnchor = null, postcodeAnchor = null, regionId = 'dk', rawText = '' } = {}
 ) {
   const st = normalizeStreetToken(primaryStreet);
   if (!st) return null;
-  const q = [st, postcode, city || municipality].filter(Boolean).join(' ');
-  let candidates = filterByPostcode(await photonSearchDk(q, 10), postcode);
-  if (!candidates.length && (postcode || city || municipality)) {
-    candidates = await photonSearchDk(st, 10);
-  }
-  if (!candidates.length) candidates = filterByPostcode(await nominatimSearchDk(q, 8), postcode);
-  if (!candidates.length && (postcode || city || municipality)) {
-    candidates = await nominatimSearchDk(st, 8);
+  // When an explicit postcode or municipality is given, search nationwide (so e.g. 7620 Lemvig works even if region=nordjylland);
+  // when neither is given, bias strongly to user's selected region first!
+  const hasExplicitArea = Boolean(postcode || municipality || city);
+  const effRegion = hasExplicitArea ? 'dk' : regionId;
+
+  const queryFor = async (streetStr) => {
+    const q = [streetStr, postcode, city || municipality].filter(Boolean).join(' ');
+    let hits = filterByPostcode(await photonSearchDk(q, 10, { regionId: effRegion }), postcode);
+    if (!hits.length) hits = filterByPostcode(await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
+    // If bounded regional search found nothing, try nationwide
+    if (!hits.length && effRegion !== 'dk') {
+      hits = await nominatimSearchDk(streetStr, 8, { regionId: 'dk', bounded: false });
+    }
+    // If postcode query returned nothing, try street + city/municipality or nationwide and filter near postcodeAnchor!
+    if (!hits.length && (postcode || city || municipality)) {
+      const broad = await nominatimSearchDk(streetStr, 10, { regionId: 'dk' });
+      hits = postcodeAnchor ? broad.filter((h) => distMetersSimple(h, postcodeAnchor) <= 18000) : filterByPostcode(broad, postcode);
+    }
+    return hits;
+  };
+
+  let candidates = await queryFor(st);
+  if (!candidates.length) {
+    const alt = danishAsciiSpellingVariant(st);
+    if (alt) candidates = await queryFor(alt);
   }
   if (!candidates.length) return null;
 
   const stLow = st.toLowerCase();
-  const exactName = candidates.filter((c) => String(c.name || '').toLowerCase() === stLow);
+  const altLow = danishAsciiSpellingVariant(st).toLowerCase();
+  const exactName = candidates.filter((c) => {
+    const cn = String(c.name || '').toLowerCase();
+    return cn === stLow || (altLow && cn === altLow);
+  });
   const pool = exactName.length ? exactName : candidates;
   if (pool.length === 1) return pool[0];
 
@@ -695,22 +810,34 @@ export async function lookupStreetDisambiguated(
     .slice(0, 3);
   const neighborHits = [];
   for (const ns of neighbors) {
-    const nq = [ns, postcode || municipality].filter(Boolean).join(' ');
-    const h = (await photonSearchDk(nq, 5)).length ? await photonSearchDk(nq, 5) : await nominatimSearchDk(nq, 4);
+    const nq = [ns, postcode || city || municipality].filter(Boolean).join(' ');
+    let h = await photonSearchDk(nq, 5, { regionId: effRegion });
+    if (!h.length) h = await nominatimSearchDk(nq, 4, { regionId: effRegion, bounded: effRegion !== 'dk' });
     neighborHits.push(...h);
   }
 
   let best = pool[0];
-  let bestScore = -1;
+  let bestScore = -Infinity;
   for (const cand of pool) {
     let score = 0;
-    if (postcode && cand.postcode === postcode) score += 10;
+    if (postcode && cand.postcode === postcode) score += 14;
+    if (postcodeAnchor) {
+      const dp = distMetersSimple(cand, postcodeAnchor);
+      if (dp <= 12000) score += 16;
+      else if (dp <= 22000) score += 6;
+      else score -= 18;
+    }
     if (muniAnchor) {
       const dm = distMetersSimple(cand, muniAnchor);
       if (dm <= 25000) score += 12;
       else if (dm <= 50000) score += 5;
-      else score -= 8;
+      else score -= 10;
     }
+    if (regionId !== 'dk') {
+      if (isPointInRegion(cand, regionId)) score += hasExplicitArea ? 2 : 14;
+      else if (!hasExplicitArea) score -= 10;
+    }
+    if (city && cand.city && cand.city.toLowerCase().includes(city.toLowerCase())) score += 8;
     if (cand.city && cand.city.length >= 3 && textLow.includes(cand.city.toLowerCase())) score += 6;
     if (cand.locality && cand.locality.length >= 3 && textLow.includes(cand.locality.toLowerCase())) score += 4;
     const matchedNeighbors = new Set();
@@ -949,7 +1076,7 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
 
 // --- Full deterministic location resolution pipeline (zero AI, zero paid keys, zero 401 DAWA) ---
 
-export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
+export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId = 'dk' } = {}) {
   const report = (msg) => {
     if (typeof onProgress === 'function') onProgress(msg);
   };
@@ -968,13 +1095,18 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     muniAnchor = mHits[0] || (await nominatimSearchDk(`${municipality}, Danmark`, 3))[0] || null;
   }
 
-  // Cross-check postcode against municipality: if a 4-digit number points > 65 km away from the named
-  // municipality (e.g. a municipal road code or project code), discard it as a false postcode!
-  if (postcode && muniAnchor) {
-    const pcHit = (await photonSearchDk(`${postcode} Danmark`, 2))[0] || (await nominatimSearchDk(`${postcode} Danmark`, 2))[0];
-    if (pcHit && distMetersSimple(pcHit, muniAnchor) > 65000) {
+  // Resolve postcode anchor strictly when postcode is given (prevents e.g. 9520 falling back to 9240 Aalborg!)
+  let postcodeAnchor = null;
+  if (postcode) {
+    const pcHits = await photonSearchDk(`${postcode} Danmark`, 2);
+    const pcHit = pcHits[0] || (await nominatimSearchDk(`${postcode}, Danmark`, 2))[0] || null;
+    if (pcHit && muniAnchor && distMetersSimple(pcHit, muniAnchor) > 65000) {
+      // Cross-check failed: 4-digit number is > 65 km from named municipality (e.g. municipal road code) -> discard!
       postcode = '';
       city = '';
+    } else if (pcHit) {
+      postcodeAnchor = pcHit;
+      if (!city && pcHit.city) city = pcHit.city;
     }
   }
 
@@ -1019,11 +1151,12 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
   if (parsed.betweenStreets && (primaryStreet || parsed.betweenStreets.mainStreet)) {
     const mainSt = primaryStreet || parsed.betweenStreets.mainStreet;
     report(`Slår "${mainSt}" og tværvejene op i OpenStreetMap...`);
-    const anchor = await lookupStreetDisambiguated(
-      mainSt,
-      [parsed.betweenStreets.fromStreet, parsed.betweenStreets.toStreet, ...parsed.streetCandidates],
-      { postcode, city, municipality, muniAnchor, rawText }
-    );
+    const anchor =
+      (await lookupStreetDisambiguated(
+        mainSt,
+        [parsed.betweenStreets.fromStreet, parsed.betweenStreets.toStreet, ...parsed.streetCandidates],
+        { postcode, city, municipality, muniAnchor, postcodeAnchor, regionId, rawText }
+      )) || postcodeAnchor || muniAnchor;
     if (anchor) {
       const [jA, jB] = await Promise.all([
         findOsmIntersection(mainSt, parsed.betweenStreets.fromStreet, anchor.lat, anchor.lon, 8000),
@@ -1076,7 +1209,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     }
   }
 
-  // Strategy 4: Explicit street intersection (e.g. "Kirkegade / Egevej" or "Lyngbro / Vildsundvej")
+  // Strategy 4: Explicit street intersection (e.g. "Kirkegade / Egevej" or "Aalborgvej / Tvoruphøjevej")
   if (parsed.junctions?.length) {
     const [nameA, nameB] = parsed.junctions[0];
     report(`Finder krydset ${nameA} & ${nameB} i OpenStreetMap...`);
@@ -1086,6 +1219,8 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
         city,
         municipality,
         muniAnchor,
+        postcodeAnchor,
+        regionId,
         rawText,
       })) ||
       (await lookupStreetDisambiguated(nameB, [nameA, ...parsed.streetCandidates], {
@@ -1093,8 +1228,11 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
         city,
         municipality,
         muniAnchor,
+        postcodeAnchor,
+        regionId,
         rawText,
       })) ||
+      postcodeAnchor ||
       muniAnchor;
     if (anchor) {
       const j = await findOsmIntersection(nameA, nameB, anchor.lat, anchor.lon, 14000);
@@ -1123,7 +1261,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     return result;
   }
 
-  // Strategy 6: Street center via Photon/Nominatim with multi-street & municipality triangulation!
+  // Strategy 6: Street center via Photon/Nominatim with postcode, municipality, region & multi-street triangulation!
   if (primaryStreet) {
     report(`Slår "${primaryStreet}" op i OpenStreetMap (krydstjekker med kommune/sideveje)...`);
     const sc = await lookupStreetDisambiguated(primaryStreet, parsed.streetCandidates, {
@@ -1131,6 +1269,8 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
       city,
       municipality,
       muniAnchor,
+      postcodeAnchor,
+      regionId,
       rawText,
     });
     if (sc) {
@@ -1150,7 +1290,32 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
   }
 
   // Strategy 7: Postcode / city / municipality center fallback
-  if (muniAnchor && !postcode && !city) {
+  if (postcodeAnchor) {
+    result.method = 'OpenStreetMap postnummer-centrum';
+    result.confidence = 'low';
+    result.postcode = postcodeAnchor.postcode || postcode;
+    result.city = postcodeAnchor.city || city;
+    result.center = { lat: postcodeAnchor.lat, lon: postcodeAnchor.lon };
+    result.labels = [postcodeAnchor.label];
+    result.notes.push('Kun postnummer blev genkendt — brug "🎯 2-punkts overlay" eller manuel tegning for at placere spærringen.');
+    return result;
+  }
+  if (city) {
+    const q = `${city} Danmark`;
+    const hits = await photonSearchDk(q, 3, { regionId });
+    const hit = hits[0] || (await nominatimSearchDk(q, 3, { regionId, bounded: regionId !== 'dk' }))[0];
+    if (hit) {
+      result.method = 'OpenStreetMap by/sted';
+      result.confidence = 'low';
+      result.postcode = hit.postcode || postcode;
+      result.city = hit.city || city;
+      result.center = { lat: hit.lat, lon: hit.lon };
+      result.labels = [hit.label];
+      result.notes.push('By/sted genkendt fra filnavn/tekst — brug "🎯 2-punkts overlay" eller manuel tegning for præcis strækning.');
+      return result;
+    }
+  }
+  if (muniAnchor) {
     result.method = 'OpenStreetMap kommune-centrum';
     result.confidence = 'low';
     result.center = { lat: muniAnchor.lat, lon: muniAnchor.lon };

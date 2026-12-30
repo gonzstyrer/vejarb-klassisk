@@ -286,6 +286,21 @@
         </p>
 
         <div class="field-group">
+          <label for="region-select"><strong>Foretrukket søgeområde (region)</strong></label>
+          <select id="region-select">
+            <option value="nordjylland">Nordjylland (NT)</option>
+            <option value="dk">Hele Danmark</option>
+            <option value="midtjylland">Midtjylland (Midttrafik)</option>
+            <option value="syddanmark">Syddanmark (Sydtrafik / FynBus)</option>
+            <option value="sjaelland">Sjælland (Movia)</option>
+            <option value="hovedstaden">Hovedstaden (Movia / BAT)</option>
+          </select>
+          <p class="muted tiny-help">
+            Prioriterer gader i din valgte region, når en skilteplan mangler postnummer/kommune (fx almindelige vejnavne som "Jernbanegade" eller "Idrætsvej"). Eksplicitte postnumre og kommuner fra planen respekteres altid i hele Danmark.
+          </p>
+        </div>
+
+        <div class="field-group">
           <label for="df-token-input"><strong>Dataforsyningen gratis token</strong> (valgfrit — til DK Skærmkort &amp; 12,5 cm Ortofoto)</label>
           <input id="df-token-input" type="password" placeholder="Indsæt dit gratis token fra dataforsyningen.dk..." autocomplete="off" />
           <p class="muted tiny-help">
@@ -305,6 +320,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20261230f"></script>
+    <script type="module" src="app.js?v=20261230g"></script>
   </body>
 </html>

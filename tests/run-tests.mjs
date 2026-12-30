@@ -169,6 +169,15 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   const pDkChars = parseDanishClosureText('Spærring på Ørebrovej og Østergade, 9690 Fjerritslev © GeoDanmark');
   assert.ok(pDkChars.streetCandidates.includes('Ørebrovej') && pDkChars.streetCandidates.includes('Østergade'), 'Danske vejnavne med Æ/Ø/Å må ikke få klippet forbogstavet');
   assert.ok(!pDkChars.streetCandidates.includes('GeoDanmark'), 'Copyright-ord som GeoDanmark må ikke genkendes som vejnavn');
+  const pScale = parseDanishClosureText('1 : 5000\nRandersvej, Sønder Ringvej og Håndværkerparken er spærret', 'randersvej.pdf');
+  assert.equal(pScale.postcode, '', 'Målestok "1 : 5000" må aldrig tolkes som postnummer 5000');
+  assert.equal(pScale.primaryStreet, 'Randersvej', 'Små bogstaver i filnavn (randersvej.pdf) skal genkendes');
+  const pPhone = parseDanishClosureText('Skilteplan for Stjernevænget Thisted\nTlf. 9776 2206\nTlf.: 4042 2206', 'Skilteplan_Stjernevaenget_Grandalsvej.pdf');
+  assert.equal(pPhone.postcode, '', '8-cifret telefonnummer (4042 2206) må aldrig tolkes som postnummer');
+  const pPermit = parseDanishClosureText('Mariagerfjord Kommune\nPark og Trafik\nØstergade 22, 9510 Arden\nTlf: 97 11 36 43', 'Tilladelse,_Storegade,_Hadsund.pdf');
+  assert.equal(pPermit.primaryStreet, 'Storegade', 'Filnavnets vej (Storegade) skal slå kommunens brevhoved');
+  assert.equal(pPermit.city, 'Hadsund', 'Filnavnets by (Hadsund) skal overtrumfe rådhusets brevhoved-by');
+  assert.equal(pPermit.postcode, '', 'Rådhusets modstridende brevhoved-postnummer (9510 Arden) skal kasseres');
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
 });
 
@@ -326,6 +335,7 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     'btn-map-df-skaerm',
     'btn-map-aerial',
     'df-token-input',
+    'region-select',
     'btn-analyze-classic',
     'btn-force-ocr',
     'btn-start-calibrate',
