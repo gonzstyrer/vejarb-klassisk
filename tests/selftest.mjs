@@ -14,6 +14,7 @@ import {
   parseDanishClosureText,
   resolveClosureWithOpenGeo,
   findAnchorPairsFromPdfLabels,
+  snapCoordToNamedRoadOsm,
   setGeoCacheHooks,
   isPointInRegion,
   getGeocodeHealth,
@@ -422,6 +423,25 @@ async function runSingleCase(rec, matchedFile) {
         };
       };
 
+      const applyProjectedCv = async (proj, labelSuffix) => {
+        if (!proj?.center) return false;
+        const roadCands = [resolved.primaryStreet, ...(parsed.streetCandidates || [])].filter(Boolean);
+        const snapped = roadCands.length ? await snapCoordToNamedRoadOsm(proj.center, roadCands, 350) : null;
+        if (snapped && snapped.distFromCoordM <= 260) {
+          pred.center = { lat: snapped.lat, lon: snapped.lon };
+          pred.autoSegments =
+            Array.isArray(snapped.segment) && snapped.segment.length >= 2
+              ? [snapped.segment]
+              : proj.segments || [];
+          pred.method = `${pred.method || 'OSM'} + ${labelSuffix}-vejsnap`;
+        } else {
+          pred.center = proj.center;
+          if (proj.segments?.length) pred.autoSegments = proj.segments;
+          pred.method = `${pred.method || 'OSM'} + ${labelSuffix}`;
+        }
+        return true;
+      };
+
       const allMapLabels = [...(textInfo.mapLabels || []), ...ocrMapLabels];
 
       if (geoPdf?.isGeoPdf && geoPdf.corners.length >= 2 && geoPdf.lpts.length >= 2) {
@@ -435,11 +455,7 @@ async function runSingleCase(rec, matchedFile) {
           pred.autoOverlayLabel = 'GeoPDF';
           const cvFeats = await ensureCvForProjection();
           const proj = projectClosureThroughTransform(gTf, cvFeats, { anchorCenter: geoPdf.center || resolved.center });
-          if (proj?.center) {
-            pred.center = proj.center;
-            if (proj.segments?.length) pred.autoSegments = proj.segments;
-            pred.method = pred.method ? `${pred.method} + GeoPDF-CV` : 'Automatisk GeoPDF + CV';
-          } else if (geoPdf.center) {
+          if (!(await applyProjectedCv(proj, 'GeoPDF-CV')) && geoPdf.center) {
             pred.center = geoPdf.center;
             pred.method = pred.method ? `${pred.method} + GeoPDF` : 'Automatisk GeoPDF';
           }
@@ -458,11 +474,7 @@ async function runSingleCase(rec, matchedFile) {
             if (autoTf.verifiedInliers >= 1 && resolved.confidence !== 'high') {
               const cvFeats = await ensureCvForProjection();
               const proj = projectClosureThroughTransform(autoTf, cvFeats, { anchorCenter: resolved.center });
-              if (proj?.center) {
-                pred.center = proj.center;
-                if (proj.segments?.length) pred.autoSegments = proj.segments;
-                pred.method = `${pred.method || 'OSM'} + Auto-overlay CV`;
-              }
+              await applyProjectedCv(proj, 'Auto-overlay CV');
             }
           }
         } catch {}
