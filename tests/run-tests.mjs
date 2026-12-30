@@ -156,6 +156,10 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   const pYear = parseDanishClosureText('Afmærkningsplan\nOmkørsel -Thylandsvej\nUge 41-42 2026\nRefsvej Byvangen');
   assert.equal(pYear.postcode, '', 'Årstallet 2026 må aldrig fejlfortolkes som postnummer');
   assert.equal(pYear.primaryStreet, 'Thylandsvej');
+  const pMuni = parseDanishClosureText('MORSØ KOMMUNE\n4910 HOVEDVEJ\nOmkørselsplan\nVildsundvej\nPræstbrovej\nLyngbro\n1:7500');
+  assert.equal(pMuni.municipality, 'Morsø Kommune', 'Skal udtrække kommune også i STORE BOGSTAVER');
+  assert.equal(pMuni.postcode, '', 'Kommunalt vejnummer "4910 HOVEDVEJ" må ikke fejlfortolkes som postnummer');
+  assert.ok(pMuni.streetCandidates.includes('Lyngbro') && pMuni.streetCandidates.includes('Vildsundvej'));
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
 });
 

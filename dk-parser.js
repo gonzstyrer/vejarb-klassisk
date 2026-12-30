@@ -136,9 +136,11 @@ const ROAD_SUFFIXES =
   '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|vangen|vang|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade|gr[øo]ningen)';
 
 const STREET_WORD_RE = new RegExp(
-  `\\b((?:(?:Gl\\.|Gammel|Ny|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.)\\s+)?[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}${ROAD_SUFFIXES})\\b`,
-  'g'
+  `\\b((?:(?:Gl\\.|Gammel|Ny|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.)\\s+)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES})\\b`,
+  'gi'
 );
+
+const STRICT_ROAD_SUFFIX_RE = /(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|toften|stien|boulevard|str[æa]de|gyde)$/i;
 
 const NOISE_STREET_WORDS = new Set([
   'blindvej',
@@ -165,10 +167,15 @@ const NOISE_STREET_WORDS = new Set([
 ]);
 
 function normalizeStreetToken(s) {
-  return String(s || '')
+  const raw = String(s || '')
     .replace(/\s+/g, ' ')
     .replace(/^[.,;:\-–—\s]+|[.,;:\-–—\s]+$/g, '')
     .trim();
+  // Convert ALL-CAPS title-block street names (e.g. "LYNGBRO", "VILDSUNDVEJ") to Title Case
+  if (raw && raw === raw.toUpperCase() && /[A-ZÆØÅ]{3,}/.test(raw)) {
+    return raw.toLowerCase().replace(/(^|[\s-])([a-zæøå])/g, (_, sep, ch) => sep + ch.toUpperCase());
+  }
+  return raw;
 }
 
 function isLikelyNoiseStreet(name) {
@@ -178,6 +185,7 @@ function isLikelyNoiseStreet(name) {
   if (/^(?:skilteplan|afmærkning|spærring|omkørsel|arbejdsområde|vejarbejde|etape|bilag|tegning)/i.test(clean)) {
     return true;
   }
+  // Reject non-proper lowercase matches when scanning case-insensitively
   return false;
 }
 
@@ -198,8 +206,9 @@ function extractPostcodesWithCities(text) {
   const out = [];
   const seen = new Set();
   const s = String(text || '');
-  // Match Danish postcode 1000..9990 optionally followed on the SAME LINE by a Danish city name
-  const re = /(?:^|[^\d.,:-])([1-9]\d{3})(?!\d)(?:[ \t]+([A-ZÆØÅ][a-zæøåéüö\-]+(?:[ \t]+[A-ZÆØÅ][a-zæøåéüö\-]+)?))?(?![.,]\d)/g;
+  // Match Danish postcode 1000..9990 optionally followed on the SAME LINE by a Danish city name (Title Case or ALL CAPS)
+  const re =
+    /(?:^|[^\d.,:-])([1-9]\d{3})(?!\d)(?:[ \t]+([A-ZÆØÅ][A-Za-zÆØÅæøåéüö\-]+(?:[ \t]+[A-ZÆØÅ][A-Za-zÆØÅæøåéüö\-]+)?))?(?![.,]\d)/g;
   let m;
   while ((m = re.exec(s)) !== null) {
     const code = Number(m[1]);
@@ -207,8 +216,13 @@ function extractPostcodesWithCities(text) {
     if ((code >= 1975 && code <= 1999) || (code >= 2001 && code <= 2099)) continue;
     if (code < 1000 || code > 9990) continue;
     const cityRaw = (m[2] || '').trim();
-    const stopCity = /^(?:og|eller|til|fra|ved|i|på|med|for|af|den|det|kl|ca|kr|m|km|del|etape|rev|bilag|uge)$/i;
-    const city = cityRaw && !stopCity.test(cityRaw.split(/\s+/)[0]) ? cityRaw : '';
+    const firstWord = cityRaw.split(/\s+/)[0] || '';
+    // Danish municipal road codes in CAD title blocks look like "1234 HOVEDVEJ" / "4910 SKOLEGADE":
+    // if the word immediately after the 4-digit code ends in a strict road suffix (never a city like Nørager/Hobro),
+    // treat it as a road code, NOT a postcode!
+    if (firstWord.length >= 5 && STRICT_ROAD_SUFFIX_RE.test(firstWord)) continue;
+    const stopCity = /^(?:og|eller|til|fra|ved|i|på|med|for|af|den|det|kl|ca|kr|m|km|del|etape|rev|bilag|uge|stk|skt)$/i;
+    const city = cityRaw && !stopCity.test(firstWord) ? normalizeStreetToken(cityRaw) : '';
     if (code === 2000 && !/frederiksberg/i.test(city)) continue;
     const key = String(code);
     if (!seen.has(key)) {
@@ -251,8 +265,9 @@ export function parseDanishClosureText(rawText, fileName = '') {
   if (!postcodes.length && fnHints.postcodes.length) postcodes = fnHints.postcodes;
   if (!postcodes.length) postcodes = extractPostcodesWithCities(original);
 
-  const muniMatch = original.match(/\b([A-ZÆØÅ][a-zæøå\-]+(?:\s+[A-ZÆØÅ][a-zæøå\-]+)?)\s+Kommune\b/i);
-  const municipality = muniMatch ? `${muniMatch[1]} Kommune` : '';
+  // Match Danish municipality in either Title Case or ALL CAPS ("MORSØ KOMMUNE", "Rebild Kommune")
+  const muniMatch = original.match(/\b([A-ZÆØÅ][A-Za-zÆØÅæøå\-]+(?:[ \t]+[A-ZÆØÅ][A-Za-zÆØÅæøå\-]+)?)[ \t]+Kommune\b/i);
+  const municipality = muniMatch ? `${normalizeStreetToken(muniMatch[1])} Kommune` : '';
 
   const detourStreets = [];
   const detourRe = /(?:omkørsel|omkørselsrute|omkøres|omlægges)\s+(?:via|ad|over|gennem)\s+([^\n.;]+)/gi;
@@ -365,9 +380,21 @@ export function parseDanishClosureText(rawText, fileName = '') {
   }
 
   for (const sm of filtered.matchAll(STREET_WORD_RE)) {
-    const st = normalizeStreetToken(sm[1]);
+    const rawTok = String(sm[1] || '').trim();
+    // Skip ordinary lowercase prose words (only accept Capitalized or ALL-CAPS road names)
+    if (!/^[A-ZÆØÅ]/.test(rawTok)) continue;
+    const st = normalizeStreetToken(rawTok);
     if (!isLikelyNoiseStreet(st)) {
       addStreet(st, detourSet.has(st.toLowerCase()) ? 0.5 : 2);
+    }
+  }
+
+  // Boost street names paired with a 4-digit municipal road code in title blocks (e.g. "4910 LYNGBRO")
+  const roadCodeRe = /\b[1-9]\d{3}[ \t]+([A-ZÆØÅ][A-Za-zÆØÅæøå\-]{3,28})\b/g;
+  for (const rcm of filtered.matchAll(roadCodeRe)) {
+    const w = rcm[1];
+    if (STRICT_ROAD_SUFFIX_RE.test(w)) {
+      addStreet(w, 7);
     }
   }
 
@@ -547,29 +574,39 @@ export async function lookupHouseAddress(streetName, houseNo, { postcode = '', c
   return best || null;
 }
 
-// Multi-street geographic triangulation: when postcode is missing, pick the street match that is
-// surrounded by the most other street names / city words detected on the same plan!
-export async function lookupStreetDisambiguated(primaryStreet, otherStreets = [], { postcode = '', city = '', rawText = '' } = {}) {
+// Multi-street geographic triangulation: when postcode is missing (or municipality is given), pick the street
+// match closest to the municipality anchor and surrounded by the most other street names / city words on the plan!
+export async function lookupStreetDisambiguated(
+  primaryStreet,
+  otherStreets = [],
+  { postcode = '', city = '', municipality = '', muniAnchor = null, rawText = '' } = {}
+) {
   const st = normalizeStreetToken(primaryStreet);
   if (!st) return null;
-  const q = [st, postcode, city].filter(Boolean).join(' ');
+  const q = [st, postcode, city || municipality].filter(Boolean).join(' ');
   let candidates = filterByPostcode(await photonSearchDk(q, 10), postcode);
+  if (!candidates.length && (postcode || city || municipality)) {
+    candidates = await photonSearchDk(st, 10);
+  }
   if (!candidates.length) candidates = filterByPostcode(await nominatimSearchDk(q, 8), postcode);
+  if (!candidates.length && (postcode || city || municipality)) {
+    candidates = await nominatimSearchDk(st, 8);
+  }
   if (!candidates.length) return null;
 
-  // Prefer exact/near street name matches
   const stLow = st.toLowerCase();
   const exactName = candidates.filter((c) => String(c.name || '').toLowerCase() === stLow);
   const pool = exactName.length ? exactName : candidates;
   if (pool.length === 1) return pool[0];
 
   const textLow = String(rawText || '').toLowerCase();
-  // Fetch positions of up to 4 neighboring street names found on the plan (e.g. via OCR)
   const neighbors = (otherStreets || [])
     .filter((s) => s && s.toLowerCase() !== stLow)
     .slice(0, 4);
   const neighborHits = (
-    await Promise.all(neighbors.map((ns) => photonSearchDk(postcode ? `${ns} ${postcode}` : ns, 6)))
+    await Promise.all(
+      neighbors.map((ns) => photonSearchDk([ns, postcode || municipality].filter(Boolean).join(' '), 6))
+    )
   ).flat();
 
   let best = pool[0];
@@ -577,12 +614,17 @@ export async function lookupStreetDisambiguated(primaryStreet, otherStreets = []
   for (const cand of pool) {
     let score = 0;
     if (postcode && cand.postcode === postcode) score += 10;
+    if (muniAnchor) {
+      const dm = distMetersSimple(cand, muniAnchor);
+      if (dm <= 25000) score += 12;
+      else if (dm <= 50000) score += 5;
+      else score -= 8;
+    }
     if (cand.city && cand.city.length >= 3 && textLow.includes(cand.city.toLowerCase())) score += 6;
     if (cand.locality && cand.locality.length >= 3 && textLow.includes(cand.locality.toLowerCase())) score += 4;
-    // Count distinct neighbor street names within 2.5 km of this candidate!
     const matchedNeighbors = new Set();
     for (const nh of neighborHits) {
-      if (distMetersSimple(cand, nh) <= 2500) {
+      if (distMetersSimple(cand, nh) <= 3500) {
         matchedNeighbors.add(String(nh.name || '').toLowerCase());
       }
     }
@@ -694,14 +736,34 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
 
   let postcode = parsed.postcode || '';
   let city = parsed.city || '';
+  const municipality = parsed.municipality || '';
   const primaryStreet = parsed.primaryStreet || '';
   const rawText = parsed.rawText || '';
+
+  // Resolve municipality anchor first when present (e.g. "Morsø Kommune") so we can cross-check postcodes & streets!
+  let muniAnchor = null;
+  if (municipality) {
+    report(`Slår kommune "${municipality}" op i OpenStreetMap...`);
+    const mHits = await photonSearchDk(`${municipality} Danmark`, 3);
+    muniAnchor = mHits[0] || (await nominatimSearchDk(`${municipality}, Danmark`, 3))[0] || null;
+  }
+
+  // Cross-check postcode against municipality: if a 4-digit number points > 65 km away from the named
+  // municipality (e.g. a municipal road code or project code), discard it as a false postcode!
+  if (postcode && muniAnchor) {
+    const pcHit = (await photonSearchDk(`${postcode} Danmark`, 2))[0] || (await nominatimSearchDk(`${postcode} Danmark`, 2))[0];
+    if (pcHit && distMetersSimple(pcHit, muniAnchor) > 65000) {
+      postcode = '';
+      city = '';
+    }
+  }
 
   const result = {
     method: '',
     confidence: 'low',
     postcode,
     city,
+    municipality,
     primaryStreet,
     center: null,
     endpoints: [],
@@ -740,7 +802,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     const anchor = await lookupStreetDisambiguated(
       mainSt,
       [parsed.betweenStreets.fromStreet, parsed.betweenStreets.toStreet, ...parsed.streetCandidates],
-      { postcode, city, rawText }
+      { postcode, city, municipality, muniAnchor, rawText }
     );
     if (anchor) {
       const [jA, jB] = await Promise.all([
@@ -798,7 +860,13 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
   if (parsed.junctions?.length) {
     const [nameA, nameB] = parsed.junctions[0];
     report(`Finder krydset ${nameA} & ${nameB} i OpenStreetMap...`);
-    const anchor = await lookupStreetDisambiguated(nameA, [nameB, ...parsed.streetCandidates], { postcode, city, rawText });
+    const anchor = await lookupStreetDisambiguated(nameA, [nameB, ...parsed.streetCandidates], {
+      postcode,
+      city,
+      municipality,
+      muniAnchor,
+      rawText,
+    });
     if (anchor) {
       const j = await findOsmIntersection(nameA, nameB, anchor.lat, anchor.lon, 8000);
       if (j) {
@@ -823,12 +891,21 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     return result;
   }
 
-  // Strategy 6: Street center via Photon/Nominatim with multi-street triangulation!
+  // Strategy 6: Street center via Photon/Nominatim with multi-street & municipality triangulation!
   if (primaryStreet) {
-    report(`Slår "${primaryStreet}" op i OpenStreetMap (krydstjekker med sideveje/bynavn)...`);
-    const sc = await lookupStreetDisambiguated(primaryStreet, parsed.streetCandidates, { postcode, city, rawText });
+    report(`Slår "${primaryStreet}" op i OpenStreetMap (krydstjekker med kommune/sideveje)...`);
+    const sc = await lookupStreetDisambiguated(primaryStreet, parsed.streetCandidates, {
+      postcode,
+      city,
+      municipality,
+      muniAnchor,
+      rawText,
+    });
     if (sc) {
-      result.method = parsed.streetCandidates.length >= 2 ? 'OpenStreetMap vejopslag (multi-vej match)' : 'OpenStreetMap vejopslag';
+      result.method =
+        municipality || parsed.streetCandidates.length >= 2
+          ? 'OpenStreetMap vejopslag (kommune/multi-vej match)'
+          : 'OpenStreetMap vejopslag';
       result.confidence = 'medium';
       result.primaryStreet = sc.name || primaryStreet;
       result.postcode = sc.postcode || postcode;
@@ -840,7 +917,15 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
     }
   }
 
-  // Strategy 7: Postcode / city center fallback
+  // Strategy 7: Postcode / city / municipality center fallback
+  if (muniAnchor && !postcode && !city) {
+    result.method = 'OpenStreetMap kommune-centrum';
+    result.confidence = 'low';
+    result.center = { lat: muniAnchor.lat, lon: muniAnchor.lon };
+    result.labels = [municipality];
+    result.notes.push(`Kommune (${municipality}) fundet — brug "🎯 2-punkts overlay" eller søgefeltet for præcis placering.`);
+    return result;
+  }
   if (postcode || city) {
     const q = [postcode, city, 'Danmark'].filter(Boolean).join(' ');
     report(`Slår område "${postcode || city}" op i OpenStreetMap...`);

@@ -7,7 +7,7 @@ import {
   parseDanishClosureText,
   resolveClosureWithOpenGeo,
   searchDanishAutocomplete,
-} from './dk-parser.js?v=20261230b';
+} from './dk-parser.js?v=20261230d';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
@@ -1282,9 +1282,14 @@ function renderAnalysisBox(parsed, resolved, active, ocrMeta) {
     ? `<p class="muted">${escapeHtml(resolved.notes.join(' '))}</p>`
     : '';
 
+  const muniLine = resolved.municipality
+    ? `<p><strong>Kommune:</strong> ${escapeHtml(resolved.municipality)}</p>`
+    : '';
+
   box.innerHTML = `
     <p>${badge} <strong>${escapeHtml(resolved.method || 'Ingen automatisk adresse')}</strong></p>
     <p><strong>Vej / sted:</strong> ${escapeHtml(resolved.primaryStreet || 'Ikke fundet')}${resolved.postcode ? ` · ${escapeHtml(resolved.postcode)} ${escapeHtml(resolved.city)}` : ''}</p>
+    ${muniLine}
     ${betweenLine}
     ${distLine}
     ${detourLine}
