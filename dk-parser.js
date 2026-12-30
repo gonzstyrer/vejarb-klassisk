@@ -799,6 +799,57 @@ export async function lookupHouseAddress(streetName, houseNo, { postcode = '', c
   return best || null;
 }
 
+function levenshteinDistance(a, b) {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  if (Math.abs(m - n) > 2) return 99;
+  const dp = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+
+// Match a candidate's town/village/locality name against document/OCR text, tolerating map-border truncation
+// (e.g. "Vester Hornum" clipped to "Vester Hornu") and 1-char OCR typos on longer place names.
+export function matchPlaceNameInText(placeName, textLow, textWords = null) {
+  const p = String(placeName || '')
+    .replace(/\s+kommune$/i, '')
+    .trim()
+    .toLowerCase();
+  if (p.length < 4 || /^\d+$/.test(p)) return 0;
+  if (p === 'danmark' || p.startsWith('region ')) return 0;
+
+  if (textLow.includes(p)) return 7;
+  // Border-truncated prefix match (e.g. "Vester Hornum" -> "Vester Hornu" at edge of map)
+  if (p.length >= 7) {
+    const p1 = p.slice(0, p.length - 1);
+    if (textLow.includes(p1)) return 6;
+    if (p.length >= 10) {
+      const p2 = p.slice(0, p.length - 2);
+      if (textLow.includes(p2)) return 5;
+    }
+  }
+  // 1-edit fuzzy OCR match on single place word >= 6 chars
+  if (!p.includes(' ') && p.length >= 6 && Array.isArray(textWords)) {
+    for (const w of textWords) {
+      if (w.length >= 5 && Math.abs(w.length - p.length) <= 1 && levenshteinDistance(p, w) <= 1) {
+        return 4;
+      }
+    }
+  }
+  return 0;
+}
+
 // Multi-street geographic triangulation: respects explicit postcode/municipality first;
 // when neither is present, prefers matches inside preferredRegion (e.g. Nordjylland / NT) and surrounded by plan neighbors!
 export async function lookupStreetDisambiguated(
@@ -815,15 +866,15 @@ export async function lookupStreetDisambiguated(
 
   const queryFor = async (streetStr) => {
     const q = [streetStr, postcode, city || municipality].filter(Boolean).join(' ');
-    let hits = filterByPostcode(await photonSearchDk(q, 10, { regionId: effRegion }), postcode);
-    if (!hits.length) hits = filterByPostcode(await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
+    let hits = filterByPostcode(await photonSearchDk(q, 12, { regionId: effRegion }), postcode);
+    if (!hits.length) hits = filterByPostcode(await nominatimSearchDk(q, 15, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
     // If bounded regional search found nothing, try nationwide
     if (!hits.length && effRegion !== 'dk') {
-      hits = await nominatimSearchDk(streetStr, 8, { regionId: 'dk', bounded: false });
+      hits = await nominatimSearchDk(streetStr, 15, { regionId: 'dk', bounded: false });
     }
     // If postcode query returned nothing, try street + city/municipality or nationwide and filter near postcodeAnchor!
     if (!hits.length && (postcode || city || municipality)) {
-      const broad = await nominatimSearchDk(streetStr, 10, { regionId: 'dk' });
+      const broad = await nominatimSearchDk(streetStr, 15, { regionId: 'dk' });
       hits = postcodeAnchor ? broad.filter((h) => distMetersSimple(h, postcodeAnchor) <= 18000) : filterByPostcode(broad, postcode);
     }
     return hits;
@@ -831,21 +882,24 @@ export async function lookupStreetDisambiguated(
 
   let candidates = await queryFor(st);
   if (!candidates.length) {
-    const alt = danishAsciiSpellingVariant(st);
-    if (alt) candidates = await queryFor(alt);
+    for (const alt of danishSpellingVariants(st)) {
+      candidates = await queryFor(alt);
+      if (candidates.length) break;
+    }
   }
   if (!candidates.length) return null;
 
   const stLow = st.toLowerCase();
-  const altLow = danishAsciiSpellingVariant(st).toLowerCase();
+  const altLows = danishSpellingVariants(st).map((v) => v.toLowerCase());
   const exactName = candidates.filter((c) => {
     const cn = String(c.name || '').toLowerCase();
-    return cn === stLow || (altLow && cn === altLow);
+    return cn === stLow || altLows.includes(cn);
   });
   const pool = exactName.length ? exactName : candidates;
   if (pool.length === 1) return pool[0];
 
   const textLow = String(rawText || '').toLowerCase();
+  const textWords = [...new Set(textLow.match(/[a-zæøå]{5,}/g) || [])];
   const neighbors = (otherStreets || [])
     .filter((s) => s && s.toLowerCase() !== stLow)
     .slice(0, 3);
@@ -879,8 +933,24 @@ export async function lookupStreetDisambiguated(
       else if (!hasExplicitArea) score -= 10;
     }
     if (city && cand.city && cand.city.toLowerCase().includes(city.toLowerCase())) score += 8;
-    if (cand.city && cand.city.length >= 3 && textLow.includes(cand.city.toLowerCase())) score += 6;
-    if (cand.locality && cand.locality.length >= 3 && textLow.includes(cand.locality.toLowerCase())) score += 4;
+    const cityMatchScore = matchPlaceNameInText(cand.city, textLow, textWords);
+    score += cityMatchScore;
+    if (cand.locality) {
+      score += Math.min(5, matchPlaceNameInText(cand.locality, textLow, textWords));
+    }
+    if (cityMatchScore === 0 && cand.label) {
+      // Also check village/town/suburb segments from Nominatim display_name
+      const parts = String(cand.label)
+        .split(',')
+        .map((x) => x.trim())
+        .filter((x) => x && x.toLowerCase() !== stLow);
+      let bestPart = 0;
+      for (const part of parts) {
+        const ps = matchPlaceNameInText(part, textLow, textWords);
+        if (ps > bestPart) bestPart = ps;
+      }
+      score += Math.min(6, bestPart);
+    }
     const matchedNeighbors = new Set();
     for (const nh of neighborHits) {
       if (distMetersSimple(cand, nh) <= 3500) {
