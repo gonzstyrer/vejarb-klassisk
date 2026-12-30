@@ -310,6 +310,8 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     assert.ok(html.includes(`id="${id}"`), `Mangler element #${id} i index.html`);
   }
   assert.ok(html.includes('ukrypteret') && html.includes('personoplysninger'), 'Mangler privatlivsadvarsel i index.html');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8');
+  assert.ok(appSrc.includes('r.localPoly') && appSrc.includes('r.dirTxt') && appSrc.includes('r.minDistClosure'), 'app.js skal tegne busruter ud fra localPoly/dirTxt/minDistClosure fra shared-routes.js');
 });
 
 await test('shared-routes.js og shared-zip.js fungerer i vejarb-klassisk namespace', () => {

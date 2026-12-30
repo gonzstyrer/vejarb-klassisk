@@ -1409,30 +1409,49 @@ function renderRoutesResult(data) {
 
   for (const s of stops.slice(0, 60)) {
     L.circleMarker([s.lat, s.lon], {
-      radius: 4,
+      radius: 4.5,
       color: '#1d4ed8',
       fillColor: '#60a5fa',
-      fillOpacity: 0.9,
+      fillOpacity: 0.92,
       weight: 1.5,
     })
       .bindPopup(`<strong>${escapeHtml(s.name)}</strong>`)
       .addTo(stopsLayerGroup);
   }
 
-  const colorByImpact = { direct: '#7c3aed', indirect: '#f59e0b', none: '#16a34a' };
-  const routeLayers = [];
-  routes.forEach((r) => {
-    if (Array.isArray(r.polyline) && r.polyline.length >= 2) {
-      const layer = L.polyline(r.polyline, {
-        color: colorByImpact[r.impact] || '#16a34a',
-        weight: r.impact === 'direct' ? 4.5 : 2.8,
-        opacity: r.impact === 'direct' ? 0.9 : 0.55,
-      })
-        .bindPopup(`<strong>${escapeHtml(r.lineName)}</strong><br/>${escapeHtml(r.direction || '')}`)
-        .addTo(routesLayerGroup);
-      routeLayers.push({ route: r, layer });
-    }
+  const colorByImpact = { direct: '#7c3aed', indirect: '#f59e0b', unaffected: '#16a34a', none: '#16a34a' };
+  const routeLayers = new Map();
+
+  // Draw unaffected first, then indirect, then direct on top so affected routes are always clearly visible
+  const drawOrder = [...routes.map((r, idx) => ({ r, idx }))].sort((a, b) => {
+    const rank = { unaffected: 0, none: 0, indirect: 1, direct: 2 };
+    return (rank[a.r.impact] ?? 0) - (rank[b.r.impact] ?? 0);
   });
+
+  for (const { r, idx } of drawOrder) {
+    const poly = Array.isArray(r.localPoly) ? r.localPoly : Array.isArray(r.polyline) ? r.polyline : [];
+    const dir = r.dirTxt || r.direction || '';
+    const distM = Number.isFinite(r.minDistClosure) ? r.minDistClosure : r.minDistM;
+    const impactLabel =
+      r.impact === 'direct' ? 'Direkte berørt' : r.impact === 'indirect' ? 'Omkørsel / indirekte' : 'Ikke berørt';
+    const stopsText = Array.isArray(r.contextStops) && r.contextStops.length
+      ? `<br/><span style="font-size:0.82em;opacity:0.85">${escapeHtml(r.contextStops.slice(0, 6).join(' → '))}</span>`
+      : '';
+    if (poly.length >= 2) {
+      const layer = L.polyline(poly, {
+        color: colorByImpact[r.impact] || '#16a34a',
+        weight: r.impact === 'direct' ? 5 : r.impact === 'indirect' ? 4 : 3,
+        opacity: r.impact === 'direct' ? 0.92 : r.impact === 'indirect' ? 0.85 : 0.55,
+      })
+        .bindPopup(
+          `<strong>${escapeHtml(r.lineName)}</strong> (${impactLabel})${dir ? `<br/>mod ${escapeHtml(dir)}` : ''}` +
+            `${r.variantLabel ? `<br/><em>${escapeHtml(r.variantLabel)}</em>` : ''}` +
+            `${Number.isFinite(distM) ? `<br/>Afstand til spærring: ${Math.round(distM)} m` : ''}${stopsText}`
+        )
+        .addTo(routesLayerGroup);
+      routeLayers.set(idx, layer);
+    }
+  }
 
   if (!routes.length) {
     box.innerHTML = '<p class="muted">Ingen busruter fundet inden for søgeradius.</p>';
@@ -1440,10 +1459,15 @@ function renderRoutesResult(data) {
     return;
   }
 
+  const indexed = routes.map((r, idx) => ({ r, idx }));
   const groups = [
-    { key: 'direct', title: '🟣 Direkte berørte ruter', list: routes.filter((r) => r.impact === 'direct') },
-    { key: 'indirect', title: '🟠 Omkørsel / indirekte', list: routes.filter((r) => r.impact === 'indirect') },
-    { key: 'none', title: '🟢 Ikke berørte ruter', list: routes.filter((r) => r.impact === 'none') },
+    { key: 'direct', title: '🟣 Direkte berørte ruter', list: indexed.filter((x) => x.r.impact === 'direct') },
+    { key: 'indirect', title: '🟠 Omkørsel / indirekte', list: indexed.filter((x) => x.r.impact === 'indirect') },
+    {
+      key: 'none',
+      title: '🟢 Ikke berørte ruter',
+      list: indexed.filter((x) => x.r.impact !== 'direct' && x.r.impact !== 'indirect'),
+    },
   ];
 
   box.innerHTML = groups
@@ -1452,28 +1476,31 @@ function renderRoutesResult(data) {
       (g) => `
       <div class="route-group-title">${g.title} (${g.list.length})</div>
       ${g.list
-        .map(
-          (r) => `
-        <div class="route-item impact-${g.key}" data-route-id="${escapeHtml(r.id || r.lineName)}">
+        .map(({ r, idx }) => {
+          const dir = r.dirTxt || r.direction || '';
+          const distM = Number.isFinite(r.minDistClosure) ? r.minDistClosure : r.minDistM;
+          return `
+        <div class="route-item impact-${g.key}" data-route-idx="${idx}">
           <div>
-            <strong>${escapeHtml(r.lineName)}</strong>
-            <div class="muted">${escapeHtml(r.direction || '')}</div>
+            <strong>${escapeHtml(r.lineName)}</strong>${r.variantLabel ? ` <span class="muted">(${escapeHtml(r.variantLabel)})</span>` : ''}
+            <div class="muted">${dir ? `mod ${escapeHtml(dir)}` : ''}</div>
           </div>
-          <span class="muted">${Number.isFinite(r.minDistM) ? `${Math.round(r.minDistM)} m` : ''}</span>
-        </div>`
-        )
+          <span class="muted">${Number.isFinite(distM) ? `${Math.round(distM)} m` : ''}</span>
+        </div>`;
+        })
         .join('')}
     `
     )
     .join('');
 
-  box.querySelectorAll('[data-route-id]').forEach((el) => {
+  box.querySelectorAll('[data-route-idx]').forEach((el) => {
     el.addEventListener('click', () => {
-      const id = el.getAttribute('data-route-id');
-      const match = routeLayers.find((x) => String(x.route.id || x.route.lineName) === id);
-      if (match?.layer) {
-        map.fitBounds(match.layer.getBounds(), { padding: [40, 40] });
-        match.layer.openPopup();
+      const idx = Number(el.getAttribute('data-route-idx'));
+      const layer = routeLayers.get(idx);
+      if (layer) {
+        layer.bringToFront();
+        map.fitBounds(layer.getBounds(), { padding: [45, 45] });
+        layer.openPopup();
       }
     });
   });
