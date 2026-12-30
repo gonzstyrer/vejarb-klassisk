@@ -8,19 +8,21 @@ import {
   resolveClosureWithOpenGeo,
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
-} from './dk-parser.js?v=20261230g';
+  snapCoordToNamedRoadOsm,
+} from './dk-parser.js?v=20261230i';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261230h';
+} from './doc-extract.js?v=20261230i';
 import {
   computeHelmertTransform,
   planToLatLon,
   getPlanCornerLatLons,
   selectBestAutoTransform,
+  projectClosureThroughTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261230e';
+} from './geo-overlay.js?v=20261230f';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -950,42 +952,35 @@ async function projectDetectedCvToMap() {
   if (!tf || !cv) return;
 
   const preferredRoad = state.lastResolved?.primaryStreet || '';
-  const projectedSegs = [];
+  const anchorCenter = state.lastResolved?.center || active?.geoPdf?.center || null;
+  const proj = projectClosureThroughTransform(
+    tf,
+    {
+      redVectors: cv.vectorRedCount > 0 ? cv.redSegments.filter((s) => s.source === 'pdf-red-vector') : [],
+      redSegments: cv.redSegments || [],
+      o45Candidates: cv.o45Candidates || [],
+    },
+    { anchorCenter }
+  );
 
-  if (cv.redSegments?.length) {
-    // Take top 3 longest detected red lines (ignore tiny duplicates)
-    for (const seg of cv.redSegments.slice(0, 3)) {
-      const gpsPts = seg.points
-        .map(([nx, ny]) => planToLatLon(tf, nx, ny))
-        .filter(Boolean)
-        .map((p) => [p.lat, p.lon]);
-      if (gpsPts.length >= 2) {
-        const snapped = $('chk-snap-road')?.checked
-          ? await snapPointsToRoadOsrm([gpsPts[0], gpsPts[gpsPts.length - 1]], preferredRoad)
-          : gpsPts;
-        projectedSegs.push(snapped);
-      }
-    }
-  } else if (cv.o45Candidates?.length >= 2) {
-    // Connect the two most distant O45 stripe clusters
-    let bestPair = [cv.o45Candidates[0], cv.o45Candidates[1]];
-    let maxD = -1;
-    for (let i = 0; i < cv.o45Candidates.length; i++) {
-      for (let j = i + 1; j < cv.o45Candidates.length; j++) {
-        const d = Math.hypot(cv.o45Candidates[i].nx - cv.o45Candidates[j].nx, cv.o45Candidates[i].ny - cv.o45Candidates[j].ny);
-        if (d > maxD) {
-          maxD = d;
-          bestPair = [cv.o45Candidates[i], cv.o45Candidates[j]];
+  const projectedSegs = [];
+  if (proj?.center) {
+    const roadCands = [preferredRoad, ...(state.lastParsed?.streetCandidates || [])].filter(Boolean);
+    const snapped =
+      $('chk-snap-road')?.checked && roadCands.length
+        ? await snapCoordToNamedRoadOsm(proj.center, roadCands, 350)
+        : null;
+    if (snapped && snapped.distFromCoordM <= 260 && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+      projectedSegs.push(snapped.segment);
+    } else if (proj.segments?.length) {
+      for (const gpsPts of proj.segments.slice(0, 3)) {
+        if (gpsPts.length >= 2) {
+          const s = $('chk-snap-road')?.checked
+            ? await snapPointsToRoadOsrm([gpsPts[0], gpsPts[gpsPts.length - 1]], preferredRoad)
+            : gpsPts;
+          projectedSegs.push(s);
         }
       }
-    }
-    const g1 = planToLatLon(tf, bestPair[0].nx, bestPair[0].ny);
-    const g2 = planToLatLon(tf, bestPair[1].nx, bestPair[1].ny);
-    if (g1 && g2) {
-      const snapped = $('chk-snap-road')?.checked
-        ? await snapPointsToRoadOsrm([[g1.lat, g1.lon], [g2.lat, g2.lon]], preferredRoad)
-        : [[g1.lat, g1.lon], [g2.lat, g2.lon]];
-      projectedSegs.push(snapped);
     }
   }
 
