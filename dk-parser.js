@@ -545,6 +545,12 @@ const IS_NODE_ENV = typeof process !== 'undefined' && Boolean(process.versions?.
 let lastNomRequestAt = 0;
 let photonFailStreak = 0;
 let photonDisabledUntil = 0;
+let nomRejectStreak = 0;
+let nomAbortedForSession = false;
+
+export function getGeocodeHealth() {
+  return { nomAbortedForSession, nomRejectStreak, photonDisabled: Date.now() < photonDisabledUntil };
+}
 
 async function fetchJsonSafe(url, timeoutMs = 6500, headers = null) {
   const cacheKey = String(url);
@@ -561,8 +567,9 @@ async function fetchJsonSafe(url, timeoutMs = 6500, headers = null) {
   if (isPhoton && Date.now() < photonDisabledUntil) return null;
 
   const isNominatim = url.startsWith(NOMINATIM_BASE);
+  if (isNominatim && nomAbortedForSession) return null;
   if (isNominatim) {
-    const wait = Math.max(0, 1050 - (Date.now() - lastNomRequestAt));
+    const wait = Math.max(0, 1100 - (Date.now() - lastNomRequestAt));
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     lastNomRequestAt = Date.now();
   }
@@ -583,6 +590,7 @@ async function fetchJsonSafe(url, timeoutMs = 6500, headers = null) {
       clearTimeout(timer);
       if (resp.ok) {
         if (isPhoton) photonFailStreak = 0;
+        if (isNominatim) nomRejectStreak = 0;
         const json = await resp.json();
         geoCache.set(cacheKey, json);
         if (externalGeoCacheHooks?.set) externalGeoCacheHooks.set(cacheKey, json);
@@ -592,6 +600,15 @@ async function fetchJsonSafe(url, timeoutMs = 6500, headers = null) {
         photonFailStreak++;
         if (photonFailStreak >= 2) photonDisabledUntil = Date.now() + 180_000;
         return null;
+      }
+      if (isNominatim && (resp.status === 403 || resp.status === 429)) {
+        nomRejectStreak++;
+        if (nomRejectStreak >= 3) {
+          nomAbortedForSession = true;
+          return null;
+        }
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
       }
       if (resp.status === 429 || resp.status >= 500) {
         await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));

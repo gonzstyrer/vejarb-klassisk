@@ -15,6 +15,8 @@ import {
   resolveClosureWithOpenGeo,
   findAnchorPairsFromPdfLabels,
   setGeoCacheHooks,
+  isPointInRegion,
+  getGeocodeHealth,
 } from '../dk-parser.js';
 import { extractPdfTextWithLayout, extractGeoPdfFromBytes } from '../doc-extract.js';
 import { computeHelmertTransform, selectBestAutoTransform } from '../geo-overlay.js';
@@ -42,6 +44,10 @@ const limitIdx = args.indexOf('--limit');
 const LIMIT = limitIdx >= 0 ? Math.max(1, Number(args[limitIdx + 1]) || 999) : 999;
 const regionIdx = args.indexOf('--region');
 const REGION = regionIdx >= 0 ? String(args[regionIdx + 1] || 'nordjylland').toLowerCase() : 'nordjylland';
+const splitIdx = args.indexOf('--split');
+const SPLIT = splitIdx >= 0 ? String(args[splitIdx + 1] || 'all').toLowerCase() : 'all';
+const SUMMARY_ONLY = args.includes('--summary-only');
+const OCR_CACHE_VERSION = 'ocr_v1';
 
 function collectFilesRecursive(dir) {
   const out = [];
@@ -83,6 +89,9 @@ function loadBenchmarkCases() {
 
 let napiCanvasMod = null;
 let tesseractWorker = null;
+let ocrCache = {};
+let ocrCacheDirty = false;
+const OCR_CACHE_PATH = path.join(BENCH_DIR, 'ocr-cache.json');
 
 async function renderPdfPageToCanvas(page) {
   if (!napiCanvasMod) napiCanvasMod = await import('@napi-rs/canvas');
@@ -98,17 +107,25 @@ async function renderPdfPageToCanvas(page) {
   return { canvas, ctx };
 }
 
-async function runNodeDanishOcr(canvas) {
+async function runNodeDanishOcr(canvas, cacheKey = '') {
+  if (cacheKey && Object.prototype.hasOwnProperty.call(ocrCache, cacheKey)) {
+    return ocrCache[cacheKey];
+  }
   if (!tesseractWorker) {
     const { createWorker } = await import('tesseract.js');
     tesseractWorker = await createWorker('dan');
   }
   const pngBuf = canvas.toBuffer('image/png');
   const res = await tesseractWorker.recognize(pngBuf);
-  return {
+  const out = {
     text: String(res?.data?.text || '').trim(),
     confidence: Math.round(Number(res?.data?.confidence || 0)),
   };
+  if (cacheKey) {
+    ocrCache[cacheKey] = out;
+    ocrCacheDirty = true;
+  }
+  return out;
 }
 
 async function runSingleCase(rec, matchedFile) {
@@ -168,7 +185,14 @@ async function runSingleCase(rec, matchedFile) {
     const needsMapOcr =
       textInfo.charCount < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2);
 
-    if (USE_CV || (USE_OCR && needsMapOcr)) {
+    const stat = fs.statSync(matchedFile);
+    const ocrKey = `${OCR_CACHE_VERSION}|${path.basename(matchedFile)}|${stat.size}`;
+    const hasCachedOcr = Object.prototype.hasOwnProperty.call(ocrCache, ocrKey);
+
+    if (USE_OCR && needsMapOcr && hasCachedOcr && !USE_CV) {
+      ocrText = ocrCache[ocrKey].text;
+      pred.usedOcr = true;
+    } else if (USE_CV || (USE_OCR && needsMapOcr)) {
       try {
         const { canvas, ctx } = await renderPdfPageToCanvas(page);
         if (USE_CV) {
@@ -179,7 +203,7 @@ async function runSingleCase(rec, matchedFile) {
           pred.yellowSignCount = (cv.yellowSigns || []).length;
         }
         if (USE_OCR && needsMapOcr) {
-          const ocr = await runNodeDanishOcr(canvas);
+          const ocr = await runNodeDanishOcr(canvas, ocrKey);
           ocrText = ocr.text;
           pred.usedOcr = true;
         }
@@ -259,8 +283,21 @@ async function main() {
     },
   });
 
+  if (fs.existsSync(OCR_CACHE_PATH)) {
+    try {
+      ocrCache = JSON.parse(fs.readFileSync(OCR_CACHE_PATH, 'utf8')) || {};
+    } catch {}
+  }
+
   const { cases, planFiles } = loadBenchmarkCases();
   let selected = cases;
+  if (SPLIT === 'dev' || SPLIT === 'holdout') {
+    const splitPath = path.join(BENCH_DIR, 'split.json');
+    if (!fs.existsSync(splitPath)) throw new Error('benchmark/split.json mangler — opret split først.');
+    const sp = JSON.parse(fs.readFileSync(splitPath, 'utf8'));
+    const allowed = new Set(SPLIT === 'dev' ? sp.devIds : sp.holdoutIds);
+    selected = selected.filter((c) => allowed.has(c.id));
+  }
   if (FILTER) {
     selected = selected.filter(
       (c) => c.fileName.toLowerCase().includes(FILTER) || c.gtAddress.toLowerCase().includes(FILTER)
@@ -268,8 +305,8 @@ async function main() {
   }
   selected = selected.slice(0, LIMIT);
 
-  const mode = `${OFFLINE ? 'offline' : USE_OCR ? 'live + OCR + CV' : USE_CV ? 'live + CV' : 'live'} · region=${REGION}`;
-  console.log(`\n=== vejarb-klassisk SELVTEST (${selected.length} sager · tilstand: ${mode}) ===\n`);
+  const mode = `${OFFLINE ? 'offline' : USE_OCR ? 'live + OCR' : USE_CV ? 'live + CV' : 'live'} · split=${SPLIT} · region=${REGION}`;
+  console.log(`\n=== vejarb-klassisk SELVTEST (${selected.length} sager · ${mode}) ===\n`);
 
   const results = [];
   const icon = { pass: 'PASS', near: 'NEAR', fail: 'FAIL' };
@@ -278,34 +315,43 @@ async function main() {
     const rec = selected[i];
     const matchedFile = matchFileForCase(rec, planFiles);
     const res = await runSingleCase(rec, matchedFile);
+    res.outsideRegion = Boolean(rec.gtCenter && !isPointInRegion(rec.gtCenter, REGION));
     results.push(res);
 
-    const distTxt = res.effectiveLocErrM != null ? `${String(res.effectiveLocErrM).padStart(6)} m` : '     —  ';
-    const autoTxt =
-      res.autoLineDistM != null
-        ? `Linje(${res.autoLineDistM}m)`
-        : res.hasAutoOverlay
-          ? 'Overlay'
-          : '—';
-    const foundTxt = [res.foundStreet, res.foundPostcode, res.foundCity || res.foundMunicipality]
-      .filter(Boolean)
-      .join(', ')
-      .slice(0, 32);
-    console.log(
-      `[${icon[res.status]}] ${String(i + 1).padStart(2)}/${selected.length} | ${res.fileName.slice(0, 30).padEnd(30)} | ${distTxt} | ${autoTxt.padEnd(11)} | ${foundTxt.padEnd(32)} | ${res.failReason || res.method}`
-    );
+    if (!SUMMARY_ONLY) {
+      const distTxt = res.effectiveLocErrM != null ? `${String(res.effectiveLocErrM).padStart(6)} m` : '     —  ';
+      const u100 = res.effectiveLocErrM != null && res.effectiveLocErrM <= 100 ? '*' : ' ';
+      const autoTxt =
+        res.autoLineDistM != null
+          ? `Linje(${res.autoLineDistM}m)`
+          : res.hasAutoOverlay
+            ? 'Overlay'
+            : '—';
+      const foundTxt = [res.foundStreet, res.foundPostcode, res.foundCity || res.foundMunicipality]
+        .filter(Boolean)
+        .join(', ')
+        .slice(0, 30);
+      console.log(
+        `[${icon[res.status]}]${u100} ${String(i + 1).padStart(2)}/${selected.length} | ${res.fileName.slice(0, 30).padEnd(30)} | ${distTxt} | ${autoTxt.padEnd(11)} | ${foundTxt.padEnd(30)} | ${res.failReason || res.method}`
+      );
+    }
 
-    // Persist disk cache every 5 cases so progress is never lost
+    if (getGeocodeHealth().nomAbortedForSession) {
+      console.error('STOP: Nominatim afviste gentagne kald (403/429) — afbryder live-opslag.');
+      break;
+    }
+
+    if (ocrCacheDirty && (i + 1) % 3 === 0) {
+      try {
+        fs.writeFileSync(OCR_CACHE_PATH, JSON.stringify(ocrCache), 'utf8');
+        ocrCacheDirty = false;
+      } catch {}
+    }
     if (cacheDirty && (i + 1) % 5 === 0) {
       try {
         fs.writeFileSync(cachePath, JSON.stringify(diskCache), 'utf8');
         cacheDirty = false;
       } catch {}
-    }
-
-    // Gentle pacing against public OSM endpoints (Photon/Nominatim/Overpass)
-    if (!OFFLINE && i < selected.length - 1) {
-      await new Promise((r) => setTimeout(r, 150));
     }
   }
 
@@ -314,56 +360,72 @@ async function main() {
       fs.writeFileSync(cachePath, JSON.stringify(diskCache), 'utf8');
     } catch {}
   }
+  if (ocrCacheDirty) {
+    try {
+      fs.writeFileSync(OCR_CACHE_PATH, JSON.stringify(ocrCache), 'utf8');
+    } catch {}
+  }
   if (tesseractWorker) {
     try {
       await tesseractWorker.terminate();
     } catch {}
   }
 
+  const outOfReg = results.filter((r) => r.outsideRegion);
   const counts = {
     total: results.length,
+    under100: results.filter((r) => r.effectiveLocErrM != null && r.effectiveLocErrM <= 100).length,
     pass: results.filter((r) => r.status === 'pass').length,
     near: results.filter((r) => r.status === 'near').length,
     fail: results.filter((r) => r.status === 'fail').length,
     autoLine: results.filter((r) => r.autoLineDistM != null).length,
     autoOverlay: results.filter((r) => r.hasAutoOverlay).length,
+    outsideTotal: outOfReg.length,
+    outsideUnder100: outOfReg.filter((r) => r.effectiveLocErrM != null && r.effectiveLocErrM <= 100).length,
+    outsidePass: outOfReg.filter((r) => r.status === 'pass').length,
+    outsideNear: outOfReg.filter((r) => r.status === 'near').length,
   };
   const passRatePct = counts.total ? Math.round((counts.pass / counts.total) * 100) : 0;
+  const u100RatePct = counts.total ? Math.round((counts.under100 / counts.total) * 100) : 0;
 
-  const prevJsonPath = path.join(BENCH_DIR, 'last-report.json');
+  const reportTag = SPLIT === 'all' ? 'last-report' : `last-report-${SPLIT}`;
+  const prevJsonPath = path.join(BENCH_DIR, `${reportTag}.json`);
   let prevReport = null;
   if (fs.existsSync(prevJsonPath)) {
     try {
       prevReport = JSON.parse(fs.readFileSync(prevJsonPath, 'utf8'));
     } catch {}
   }
-  const diff = !FILTER && LIMIT >= cases.length && !OFFLINE ? diffReports(results, prevReport) : null;
+  const diff = !FILTER && !OFFLINE ? diffReports(results, prevReport) : null;
 
   const report = {
     runAt: new Date().toISOString(),
     mode,
+    split: SPLIT,
     counts,
     passRatePct,
+    u100RatePct,
     diff,
     results,
   };
 
-  if (!FILTER && LIMIT >= cases.length && !OFFLINE) {
+  if (!FILTER && !OFFLINE) {
     fs.writeFileSync(prevJsonPath, JSON.stringify(report, null, 2), 'utf8');
-    fs.writeFileSync(path.join(BENCH_DIR, 'last-report.md'), formatMarkdownReport(report), 'utf8');
+    if (!SUMMARY_ONLY) {
+      fs.writeFileSync(path.join(BENCH_DIR, `${reportTag}.md`), formatMarkdownReport(report), 'utf8');
+    }
   }
 
   console.log('\n----------------------------------------------------------------');
   console.log(
-    `SAMLET: ${counts.pass}/${counts.total} ramt rigtig vej (${passRatePct} %), ${counts.near} nærliggende (< 3 km), ${counts.fail} fejlet`
+    `SAMLET (${SPLIT}): <=100m: ${counts.under100}/${counts.total} (${u100RatePct}%) | <=500m: ${counts.pass}/${counts.total} (${passRatePct}%) | <=3km: ${counts.pass + counts.near}/${counts.total} | FAIL: ${counts.fail}`
   );
-  console.log(`Auto-tegnet linje: ${counts.autoLine} | Auto-overlay: ${counts.autoOverlay}`);
-  if (diff) {
-    console.log(`Diff mod forrige kørsel: +${diff.improved} forbedret, -${diff.regressed} regressioner`);
+  console.log(
+    `Auto-linje: ${counts.autoLine} | Auto-overlay: ${counts.autoOverlay} | Uden for region: ${counts.outsidePass}/${counts.outsideTotal} <=500m (${counts.outsideUnder100} <=100m, ${counts.outsideNear} near)`
+  );
+  if (diff && !SUMMARY_ONLY) {
+    console.log(`Diff mod forrige (${SPLIT}): +${diff.improved} forbedret, -${diff.regressed} regressioner`);
     for (const d of diff.details) console.log(`  ${d}`);
-  }
-  if (!FILTER && LIMIT >= cases.length && !OFFLINE) {
-    console.log(`Rapport gemt i benchmark/last-report.md`);
   }
 }
 
