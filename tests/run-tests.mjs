@@ -12,9 +12,10 @@ import {
   extractMentionedDistanceMeters,
   parseDanishClosureText,
   snapCoordToNamedRoadOsm,
+  findOsmIntersection,
   setGeoCacheHooks,
 } from '../dk-parser.js';
-import { extractGeoPdfFromBytes } from '../doc-extract.js';
+import { extractGeoPdfFromBytes, reconstructPdfTextRuns } from '../doc-extract.js';
 import {
   latLonToMercator,
   mercatorToLatLon,
@@ -215,6 +216,52 @@ await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste ve
   }
 });
 
+await test('findOsmIntersection finder eksakt vejkryds fra to Nominatim GeoJSON-vejlinjer', async () => {
+  const mockStore = new Map();
+  const roadA = [
+    {
+      name: 'Lyngbro',
+      address: { road: 'Lyngbro' },
+      geojson: {
+        type: 'LineString',
+        coordinates: [
+          [8.7700, 56.8350],
+          [8.7760, 56.8350],
+        ],
+      },
+    },
+  ];
+  const roadB = [
+    {
+      name: 'Vildsundvej',
+      address: { road: 'Vildsundvej' },
+      geojson: {
+        type: 'LineString',
+        coordinates: [
+          [8.7730, 56.8320],
+          [8.7730, 56.8380],
+        ],
+      },
+    },
+  ];
+  setGeoCacheHooks({
+    get: (k) => {
+      if (k.includes('polygon_geojson=1') && k.includes('Lyngbro')) return roadA;
+      if (k.includes('polygon_geojson=1') && k.includes('Vildsundvej')) return roadB;
+      return mockStore.get(k);
+    },
+    set: (k, v) => mockStore.set(k, v),
+  });
+  try {
+    const j = await findOsmIntersection('Lyngbro', 'Vildsundvej', 56.835, 8.773, 4000);
+    assert.ok(j, 'Skal finde krydset mellem de to GeoJSON-linjer');
+    assert.ok(Math.abs(j.lat - 56.835) < 1e-4 && Math.abs(j.lon - 8.773) < 1e-4, `Uventet krydspunkt: ${JSON.stringify(j)}`);
+    assert.ok(Array.isArray(j.crossSegment) && j.crossSegment.length >= 2, 'Skal bygge et auto-segment gennem krydset');
+  } finally {
+    setGeoCacheHooks(null);
+  }
+});
+
 console.log('\n=== 3. 2-punkts Helmert-kalibrering & GeoPDF (geo-overlay.js + doc-extract.js) ===');
 
 await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 1 m fejl', () => {
@@ -259,6 +306,30 @@ await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 
     { text: 'Forkert', planPt: { x: 0.5, y: 0.5 }, geoPt: { lat: 55.67, lon: 12.56 }, isPlace: true },
   ]);
   assert.equal(autoBad, null, 'Inkonsekvent 3. kontrolpunkt skal afvises');
+});
+
+await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele danske vejnavne', () => {
+  const cos = Math.cos((-34.5 * Math.PI) / 180);
+  const sin = Math.sin((-34.5 * Math.PI) / 180);
+  const makeGlyph = (str, x, y, w, sx = 18) => ({
+    str,
+    width: w,
+    height: 12,
+    transform: [sx * cos, sx * sin, -12 * sin, 12 * cos, x, y],
+  });
+  const items = [
+    makeGlyph('V', 100, 200, 7, 15),
+    makeGlyph('il', 106, 196, 9, 44),
+    makeGlyph('d', 114, 191, 7, 18),
+    makeGlyph('s', 120, 187, 6, 18),
+    makeGlyph('und', 125, 183, 18, 18),
+    makeGlyph('v', 141, 172, 6, 18),
+    makeGlyph('e', 146, 169, 6, 18),
+    makeGlyph('j', 151, 165, 4, 44),
+  ];
+  const vp = { width: 1000, height: 800, convertToViewportPoint: (x, y) => [x, 800 - y] };
+  const runs = reconstructPdfTextRuns(items, vp);
+  assert.ok(runs.some((r) => r.str === 'Vildsundvej'), `Forventede samlet "Vildsundvej", fik: ${JSON.stringify(runs.map((r) => r.str))}`);
 });
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {

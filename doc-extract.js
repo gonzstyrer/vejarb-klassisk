@@ -4,6 +4,107 @@ import { utm32ToLatLon } from './dk-parser.js';
 
 const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 
+// Reconstruct rotated / character-split CAD text runs from pdf.js textContent items
+export function reconstructPdfTextRuns(rawItems, viewport) {
+  const pageW = Math.max(viewport?.width || 1, 1);
+  const pageH = Math.max(viewport?.height || 1, 1);
+  const toVp = (px, py) =>
+    typeof viewport?.convertToViewportPoint === 'function' ? viewport.convertToViewportPoint(px, py) : [px, py];
+
+  const items = [];
+  for (const it of rawItems || []) {
+    const rawStr = String(it?.str || '');
+    const str = rawStr.trim();
+    if (!str) continue;
+    const tx = Array.isArray(it.transform) && it.transform.length >= 6 ? it.transform : [1, 0, 0, 1, 0, 0];
+    const [vx, vy] = toVp(tx[4], tx[5]);
+    // Use vertical em-height hypot(tx[2], tx[3]) because CAD exports often scale horizontal width per narrow glyph (i, l, r, j)
+    const fontSize = Math.max(4, Math.hypot(tx[2], tx[3]) || Math.abs(it.height || 0) || Math.hypot(tx[0], tx[1]) || 10);
+    const [vx2, vy2] = toVp(tx[4] + tx[0], tx[5] + tx[1]);
+    const dirLen = Math.hypot(vx2 - vx, vy2 - vy) || 1;
+    const ux = (vx2 - vx) / dirLen;
+    const uy = (vy2 - vy) / dirLen;
+    const angle = Math.atan2(uy, ux);
+    const isRotated = Math.abs(uy) > 0.08 || ux < 0;
+    const w = Math.abs(it.width || 0) || str.length * fontSize * 0.52;
+    const nx = Math.max(0, Math.min(1, vx / pageW));
+    const ny = Math.max(0, Math.min(1, vy / pageH));
+    items.push({ str, x: vx, y: vy, nx, ny, w, fontSize, ux, uy, angle, isRotated });
+  }
+
+  // Merge consecutive stream items that sit along the same rotated or character-split baseline
+  const angleDiff = (a, b) => {
+    let d = Math.abs(a - b) % (Math.PI * 2);
+    if (d > Math.PI) d = Math.PI * 2 - d;
+    return d;
+  };
+
+  const runs = [];
+  for (const it of items) {
+    const prev = runs[runs.length - 1];
+    let merged = false;
+    if (prev && angleDiff(prev.angle, it.angle) < 0.16) {
+      const sizeRatio = Math.max(prev.fontSize, it.fontSize) / Math.max(1, Math.min(prev.fontSize, it.fontSize));
+      if (sizeRatio <= 1.7) {
+        const dx = it.x - prev.lastX;
+        const dy = it.y - prev.lastY;
+        const along = dx * prev.ux + dy * prev.uy;
+        const perp = Math.abs(-dx * prev.uy + dy * prev.ux);
+        const gap = along - prev.lastW;
+        // Tight baseline continuity for rotated CAD glyph runs or horizontal kerning-split words
+        const maxGap = prev.isRotated ? prev.fontSize * 1.45 : prev.fontSize * 0.28;
+        if (perp <= prev.fontSize * 0.65 && along >= -prev.fontSize * 0.35 && gap <= maxGap) {
+          const needsSpace = gap > prev.fontSize * 0.22;
+          prev.str += (needsSpace ? ' ' : '') + it.str;
+          prev.lastX = it.x;
+          prev.lastY = it.y;
+          prev.lastW = it.w;
+          prev.endX = it.x + it.ux * it.w;
+          prev.endY = it.y + it.uy * it.w;
+          prev.nx = Math.max(0, Math.min(1, ((prev.x + prev.endX) / 2) / pageW));
+          prev.ny = Math.max(0, Math.min(1, ((prev.y + prev.endY) / 2) / pageH));
+          prev.count++;
+          merged = true;
+        } else if (prev.isRotated && perp <= prev.fontSize * 2.2 && Math.hypot(it.x - prev.x, it.y - prev.y) <= prev.fontSize * 3.5) {
+          // Stacked multi-line rotated CAD callout (e.g. "Krydset ved" / "Vildsundvej/" / "Lyngbro")
+          prev.str += ' ' + it.str;
+          prev.x = it.x;
+          prev.y = it.y;
+          prev.lastX = it.x;
+          prev.lastY = it.y;
+          prev.lastW = it.w;
+          prev.endX = it.x + it.ux * it.w;
+          prev.endY = it.y + it.uy * it.w;
+          prev.count++;
+          merged = true;
+        }
+      }
+    }
+    if (!merged) {
+      runs.push({
+        str: it.str,
+        x: it.x,
+        y: it.y,
+        lastX: it.x,
+        lastY: it.y,
+        lastW: it.w,
+        endX: it.x + it.ux * it.w,
+        endY: it.y + it.uy * it.w,
+        nx: it.nx,
+        ny: it.ny,
+        w: it.w,
+        fontSize: it.fontSize,
+        ux: it.ux,
+        uy: it.uy,
+        angle: it.angle,
+        isRotated: it.isRotated,
+        count: 1,
+      });
+    }
+  }
+  return runs;
+}
+
 // Extract text from a pdf.js page, separating title-block text (corners/bottom) from map text labels
 export async function extractPdfTextWithLayout(pdfPage) {
   const viewport = pdfPage.getViewport({ scale: 1 });
@@ -11,19 +112,12 @@ export async function extractPdfTextWithLayout(pdfPage) {
   const pageW = Math.max(viewport.width, 1);
   const pageH = Math.max(viewport.height, 1);
 
-  const items = [];
-  for (const it of textContent.items || []) {
-    const str = String(it.str || '').trim();
-    if (!str) continue;
-    const tx = it.transform || [1, 0, 0, 1, 0, 0];
-    const [vx, vy] = viewport.convertToViewportPoint(tx[4], tx[5]);
-    const nx = Math.max(0, Math.min(1, vx / pageW));
-    const ny = Math.max(0, Math.min(1, vy / pageH));
-    items.push({ str, x: vx, y: vy, nx, ny, w: Math.abs(it.width || 0) });
-  }
+  const runs = reconstructPdfTextRuns(textContent.items || [], viewport);
+  const horizontalRuns = runs.filter((r) => !r.isRotated);
+  const rotatedRuns = runs.filter((r) => r.isRotated && r.str.replace(/\s+/g, '').length >= 3);
 
-  // Group into reading lines (y within 8 pt)
-  const sorted = [...items].sort((a, b) => (Math.abs(a.y - b.y) > 8 ? a.y - b.y : a.x - b.x));
+  // Group horizontal runs into reading lines (y within 8 pt)
+  const sorted = [...horizontalRuns].sort((a, b) => (Math.abs(a.y - b.y) > 8 ? a.y - b.y : a.x - b.x));
   const lines = [];
   for (const it of sorted) {
     const last = lines[lines.length - 1];
@@ -35,15 +129,16 @@ export async function extractPdfTextWithLayout(pdfPage) {
     }
   }
 
-  const fullText = lines.map((l) => l.parts.join(' ')).join('\n');
+  const rotatedLines = rotatedRuns.map((r) => r.str);
+  const fullText = [...lines.map((l) => l.parts.join(' ')), ...rotatedLines].join('\n');
 
   // Title block is typically in the bottom 28% (especially bottom-right/left) or top 12% header
   const titleLines = lines.filter((l) => l.ny >= 0.72 || l.ny <= 0.12);
   const titleBlockText = titleLines.map((l) => l.parts.join(' ')).join('\n');
 
-  // Map labels: short text items inside the central map area (possible street names with exact positions)
-  const mapLabels = items
-    .filter((it) => it.ny > 0.08 && it.ny < 0.88 && it.str.length >= 4 && it.str.length <= 40)
+  // Map labels: short text runs inside the central map area (including reconstructed rotated road names!)
+  const mapLabels = runs
+    .filter((it) => it.ny > 0.08 && it.ny < 0.88 && it.str.length >= 4 && it.str.length <= 45)
     .map((it) => ({ text: it.str, nx: it.nx, ny: it.ny }));
 
   return {

@@ -738,7 +738,7 @@ export async function searchDanishAutocomplete(query, limit = 7, { regionId = 'd
   });
 }
 
-// Generate Danish ASCII->UTF8 spelling variant (e.g. "Solgaardsvej" -> "Solgårdsvej", "Stjernevaenget" -> "Stjernevænget")
+// Generate Danish spelling variants (ASCII aa/ae/oe -> å/æ/ø, and silent-d ld/nd -> l/n such as Vildsundvej -> Vilsundvej)
 function danishAsciiSpellingVariant(s) {
   const alt = String(s || '')
     .replace(/aa/g, 'å')
@@ -748,6 +748,22 @@ function danishAsciiSpellingVariant(s) {
     .replace(/oe/g, 'ø')
     .replace(/Oe/g, 'Ø');
   return alt !== s ? alt : '';
+}
+
+function danishSpellingVariants(s) {
+  const orig = String(s || '').trim();
+  if (!orig) return [];
+  const out = [];
+  const add = (v) => {
+    if (v && v.toLowerCase() !== orig.toLowerCase() && !out.some((x) => x.toLowerCase() === v.toLowerCase())) {
+      out.push(v);
+    }
+  };
+  add(danishAsciiSpellingVariant(orig));
+  // Silent-d variations common in Danish road/place names (e.g. Vildsundvej <-> Vilsundvej, Guldager <-> Gulager)
+  if (/ld[bcdfghjklmnpqrstvwxz]/i.test(orig)) add(orig.replace(/ld([bcdfghjklmnpqrstvwxz])/gi, 'l$1'));
+  if (/nd[bcdfghjklmnpqrstvwxz]/i.test(orig)) add(orig.replace(/nd([bcdfghjklmnpqrstvwxz])/gi, 'n$1'));
+  return out;
 }
 
 function filterByPostcode(hits, postcode) {
@@ -1023,17 +1039,9 @@ function buildSegmentFromProjection(hit, halfSpanM = 40) {
   return span >= 10 ? full : null;
 }
 
-async function nominatimRoadGeometriesNear(streetName, coord, radiusM = 450) {
+async function nominatimRoadGeometriesInViewbox(streetName, viewboxStr, limit = 20, { dedupe = true } = {}) {
   const st = normalizeStreetToken(streetName);
-  if (!st || !coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) return [];
-  const dLat = radiusM / 111320;
-  const dLon = radiusM / (111320 * Math.max(0.2, Math.cos((coord.lat * Math.PI) / 180)));
-  const viewbox = [
-    (coord.lon - dLon).toFixed(5),
-    (coord.lat + dLat).toFixed(5),
-    (coord.lon + dLon).toFixed(5),
-    (coord.lat - dLat).toFixed(5),
-  ].join(',');
+  if (!st || !viewboxStr) return [];
 
   const queryOnce = async (qStr) => {
     const params = new URLSearchParams({
@@ -1042,10 +1050,11 @@ async function nominatimRoadGeometriesNear(streetName, coord, radiusM = 450) {
       addressdetails: '1',
       polygon_geojson: '1',
       bounded: '1',
-      limit: '8',
-      viewbox,
+      limit: String(limit),
+      viewbox: viewboxStr,
       q: qStr,
     });
+    if (!dedupe) params.set('dedupe', '0');
     const data = await fetchJsonSafe(`${NOMINATIM_BASE}?${params.toString()}`);
     if (!Array.isArray(data)) return [];
     const qLow = qStr.toLowerCase();
@@ -1064,10 +1073,136 @@ async function nominatimRoadGeometriesNear(streetName, coord, radiusM = 450) {
 
   let hits = await queryOnce(st);
   if (!hits.length) {
-    const alt = danishAsciiSpellingVariant(st);
-    if (alt) hits = await queryOnce(alt);
+    for (const alt of danishSpellingVariants(st)) {
+      hits = await queryOnce(alt);
+      if (hits.length) break;
+    }
   }
   return hits;
+}
+
+async function nominatimRoadGeometriesNear(streetName, coord, radiusM = 450, limit = 8, opts = {}) {
+  if (!coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) return [];
+  const dLat = radiusM / 111320;
+  const dLon = radiusM / (111320 * Math.max(0.2, Math.cos((coord.lat * Math.PI) / 180)));
+  const viewbox = [
+    (coord.lon - dLon).toFixed(5),
+    (coord.lat + dLat).toFixed(5),
+    (coord.lon + dLon).toFixed(5),
+    (coord.lat - dLat).toFixed(5),
+  ].join(',');
+  return nominatimRoadGeometriesInViewbox(streetName, viewbox, limit, opts);
+}
+
+function viewboxFromPolylines(polylines, padMeters = 450) {
+  let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+  for (const poly of polylines) {
+    for (const p of poly) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+  }
+  if (!Number.isFinite(minLat)) return '';
+  const midLat = (minLat + maxLat) / 2;
+  const dLat = padMeters / 111320;
+  const dLon = padMeters / (111320 * Math.max(0.2, Math.cos((midLat * Math.PI) / 180)));
+  return [
+    (minLon - dLon).toFixed(5),
+    (maxLat + dLat).toFixed(5),
+    (maxLon + dLon).toFixed(5),
+    (minLat - dLat).toFixed(5),
+  ].join(',');
+}
+
+function segmentIntersectionPoint(a1, a2, b1, b2) {
+  // Exact 2D segment intersection in local lat/lon coordinates
+  const dxA = a2.lon - a1.lon;
+  const dyA = a2.lat - a1.lat;
+  const dxB = b2.lon - b1.lon;
+  const dyB = b2.lat - b1.lat;
+  const denom = dxA * dyB - dyA * dxB;
+  if (Math.abs(denom) < 1e-14) return null;
+  const t = ((b1.lon - a1.lon) * dyB - (b1.lat - a1.lat) * dxB) / denom;
+  const u = ((b1.lon - a1.lon) * dyA - (b1.lat - a1.lat) * dxA) / denom;
+  if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+    return {
+      lat: Number((a1.lat + t * dyA).toFixed(6)),
+      lon: Number((a1.lon + t * dxA).toFixed(6)),
+    };
+  }
+  return null;
+}
+
+function closestPointBetweenPolylines(polysA, polysB, maxDistM = 55) {
+  let best = null;
+  const padLat = (maxDistM + 60) / 111320;
+  const padLon = padLat * 2;
+  const bboxOf = (poly) => {
+    let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+    for (const p of poly) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+    return { minLat, maxLat, minLon, maxLon };
+  };
+  const boxesB = polysB.map(bboxOf);
+
+  for (const pA of polysA) {
+    const bA = bboxOf(pA);
+    for (let bi = 0; bi < polysB.length; bi++) {
+      const bB = boxesB[bi];
+      if (
+        bA.maxLat + padLat < bB.minLat ||
+        bA.minLat - padLat > bB.maxLat ||
+        bA.maxLon + padLon < bB.minLon ||
+        bA.minLon - padLon > bB.maxLon
+      ) {
+        continue;
+      }
+      const pB = polysB[bi];
+      for (let i = 0; i < pA.length - 1; i++) {
+        for (let j = 0; j < pB.length - 1; j++) {
+          const cross = segmentIntersectionPoint(pA[i], pA[i + 1], pB[j], pB[j + 1]);
+          if (cross) {
+            return { pt: cross, distM: 0 };
+          }
+          const c1 = projectPointToSegmentMeters(pA[i], pB[j], pB[j + 1]);
+          if (!best || c1.distM < best.distM) {
+            best = {
+              pt: { lat: Number(((pA[i].lat + c1.proj.lat) / 2).toFixed(6)), lon: Number(((pA[i].lon + c1.proj.lon) / 2).toFixed(6)) },
+              distM: c1.distM,
+            };
+          }
+          const c2 = projectPointToSegmentMeters(pA[i + 1], pB[j], pB[j + 1]);
+          if (c2.distM < best.distM) {
+            best = {
+              pt: { lat: Number(((pA[i + 1].lat + c2.proj.lat) / 2).toFixed(6)), lon: Number(((pA[i + 1].lon + c2.proj.lon) / 2).toFixed(6)) },
+              distM: c2.distM,
+            };
+          }
+          const c3 = projectPointToSegmentMeters(pB[j], pA[i], pA[i + 1]);
+          if (c3.distM < best.distM) {
+            best = {
+              pt: { lat: Number(((pB[j].lat + c3.proj.lat) / 2).toFixed(6)), lon: Number(((pB[j].lon + c3.proj.lon) / 2).toFixed(6)) },
+              distM: c3.distM,
+            };
+          }
+          const c4 = projectPointToSegmentMeters(pB[j + 1], pA[i], pA[i + 1]);
+          if (c4.distM < best.distM) {
+            best = {
+              pt: { lat: Number(((pB[j + 1].lat + c4.proj.lat) / 2).toFixed(6)), lon: Number(((pB[j + 1].lon + c4.proj.lon) / 2).toFixed(6)) },
+              distM: c4.distM,
+            };
+          }
+        }
+      }
+    }
+  }
+  return best && best.distM <= maxDistM ? best : null;
 }
 
 // Snap an embedded map-center coordinate (e.g. from plan title block) onto the closest matching named road
@@ -1106,6 +1241,32 @@ export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, ra
   const a = normalizeStreetToken(streetA);
   const b = normalizeStreetToken(streetB);
   if (!a || !b || !Number.isFinite(nearLat) || !Number.isFinite(nearLon)) return null;
+
+  // Primary path: Nominatim bounded GeoJSON polylines with dedupe=0 and tight road-A bbox for road-B
+  const anchor = { lat: nearLat, lon: nearLon };
+  const geoRadius = Math.min(radiusM, 7500);
+  const featsA = await nominatimRoadGeometriesNear(a, anchor, geoRadius, 30, { dedupe: false });
+  if (featsA.length) {
+    const polysA = featsA.flatMap((f) => f.polylines);
+    const tightBox = viewboxFromPolylines(polysA, 500);
+    const featsB = tightBox
+      ? await nominatimRoadGeometriesInViewbox(b, tightBox, 30, { dedupe: false })
+      : await nominatimRoadGeometriesNear(b, anchor, geoRadius, 30, { dedupe: false });
+    if (featsB.length) {
+      const polysB = featsB.flatMap((f) => f.polylines);
+      const cross = closestPointBetweenPolylines(polysA, polysB, 55);
+      if (cross) {
+        const projA = closestPointOnPolylines(cross.pt, polysA);
+        const crossSegment = projA ? buildSegmentFromProjection(projA, 35) : null;
+        return {
+          lat: cross.pt.lat,
+          lon: cross.pt.lon,
+          label: `${featsA[0].name || a} & ${featsB[0].name || b}`,
+          crossSegment,
+        };
+      }
+    }
+  }
 
   const q = `[out:json][timeout:8];
 (
