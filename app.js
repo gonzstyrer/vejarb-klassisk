@@ -1307,6 +1307,10 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
             tryRotations: true,
           });
           active.ocrText = ocrMeta.text;
+          if (Array.isArray(ocrMeta.mapLabels) && ocrMeta.mapLabels.length) {
+            active.textInfo = active.textInfo || { fullText: '', titleBlockText: '', mapLabels: [], charCount: 0 };
+            active.textInfo.mapLabels = [...(active.textInfo.mapLabels || []), ...ocrMeta.mapLabels];
+          }
         } catch (err) {
           setStatus(`OCR kunne ikke gennemføres (${err.message}) — fortsætter med filnavn/tekst.`, false);
         }

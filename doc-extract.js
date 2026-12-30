@@ -315,6 +315,40 @@ function ensureTesseractLoaded() {
   return tesseractLoadPromise;
 }
 
+// Extract normalized full-page (nx, ny) street-label anchors from Tesseract blocks output on a tile crop
+export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight) {
+  if (!Array.isArray(blocks) || !subWidth || !subHeight) return [];
+  const tx = tile ? tile.x : 0;
+  const ty = tile ? tile.y : 0;
+  const tw = tile ? tile.w : 1;
+  const th = tile ? tile.h : 1;
+  const seen = new Set();
+  const labels = [];
+
+  for (const blk of blocks) {
+    for (const para of blk?.paragraphs || []) {
+      for (const line of para?.lines || []) {
+        const raw = cleanOcrText(line?.text || '');
+        const bb = line?.bbox;
+        if (!raw || !bb) continue;
+        const parsed = parseDanishClosureText(raw);
+        if (!parsed.streetCandidates.length) continue;
+        const cx = ((bb.x0 + bb.x1) / 2) / subWidth;
+        const cy = ((bb.y0 + bb.y1) / 2) / subHeight;
+        const nx = Math.max(0, Math.min(1, tx + cx * tw));
+        const ny = Math.max(0, Math.min(1, ty + cy * th));
+        for (const st of parsed.streetCandidates.slice(0, 2)) {
+          const key = st.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          labels.push({ text: st, nx: Number(nx.toFixed(5)), ny: Number(ny.toFixed(5)) });
+        }
+      }
+    }
+  }
+  return labels;
+}
+
 // Run local browser-side Danish OCR (Tesseract.js WASM):
 // 1) High-res cropped title blocks (bottom-right, bottom-left, top banner)
 // 2) Full-map sparse text OCR (PSM 11) + 90°/270° rotation fallback on sideways plans
@@ -325,7 +359,7 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
   report('Indlæser dansk OCR-motor (Tesseract.js lokalt i browseren)...');
   const Tesseract = await ensureTesseractLoaded();
 
-  const runPass = async (canvas, label, psm = '11') => {
+  const runPass = async (canvas, label, psm = '11', withBlocks = false) => {
     const res = await Tesseract.recognize(canvas, 'dan', {
       tessedit_pageseg_mode: psm,
       logger: (m) => {
@@ -336,7 +370,7 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
     });
     const text = cleanOcrText(res?.data?.text || '');
     const confidence = Number(res?.data?.confidence || 0);
-    return { text, confidence };
+    return { text, confidence, blocks: withBlocks ? res?.data?.blocks || [] : [] };
   };
 
   // Pass 1: High-res title blocks (where municipality, postcode, address & project title live)
@@ -372,12 +406,16 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
 
   // Pass 4: Tiled high-contrast map OCR when standard passes found no coords and < 2 streets (rescues light-gray Standardkort labels)
   const prelim = parseDanishClosureText(combined);
+  const ocrMapLabels = [];
   if (!prelim.coords && (!prelim.primaryStreet || (prelim.streetCandidates.length < 2 && !prelim.postcode))) {
     const tileParts = [];
     for (const tile of MAP_OCR_TILES) {
       const tileCanvas = makeOcrCanvas(sourceCanvas, 0, tile, 1800, { whiteAnchored: true });
-      const res = await runPass(tileCanvas, `Aflæser kortudsnit (${tile.name})`, '11');
+      const res = await runPass(tileCanvas, `Aflæser kortudsnit (${tile.name})`, '11', true);
       if (res.text) tileParts.push(res.text);
+      if (res.blocks?.length) {
+        ocrMapLabels.push(...extractOcrMapLabelsFromBlocks(res.blocks, tile, tileCanvas.width, tileCanvas.height));
+      }
     }
     if (tileParts.length) {
       combined = [combined, ...tileParts].filter(Boolean).join('\n');
@@ -387,6 +425,7 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
   return {
     text: combined,
     titleText: titleParts.join('\n'),
+    mapLabels: ocrMapLabels,
     confidence: Math.round(Math.max(best.confidence, bestTitleConf)),
     rotationDeg: bestRotation,
   };

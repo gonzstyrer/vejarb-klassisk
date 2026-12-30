@@ -1565,13 +1565,13 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
   const skipRe =
     /^(?:stk|skt|noter|signatur|eksist|nyt|flyttet|rampe|omkørsel|arbejdsområde|kommune|dato|proj|tegnet|kontrol|godk|rev|afmærkning|delvist|spærret|arbejdskørsel|tilladt|blind|vej|uge|kl|dd)$/i;
 
-  // Deduplicate and pick clean geographic label candidates inside the map area (avoid legend on far right nx > 0.78)
+  // Deduplicate and pick clean geographic label candidates inside the map area (avoid legend on far right/bottom)
   const seen = new Set();
   const candidates = [];
   for (const lb of mapLabels) {
     const txt = String(lb?.text || '').replace(/\s+/g, ' ').trim();
-    if (txt.length < 4 || txt.length > 32) continue;
-    if (lb.nx > 0.76 || lb.ny > 0.86) continue;
+    if (txt.length < 4 || txt.length > 36) continue;
+    if (lb.nx > 0.88 || lb.ny > 0.90) continue;
     if (/\d/.test(txt) || /[/:=()]/.test(txt)) continue;
     if (!/^[A-ZÆØÅ]/.test(txt)) continue;
     const first = txt.split(/\s+/)[0];
@@ -1591,40 +1591,48 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
     return aRoad - bRoad;
   });
 
-  // Pick up to 6 well-separated candidates on the PDF page
+  // Pick up to 8 well-separated candidates on the PDF page
   const picked = [];
   for (const c of placeFirst) {
-    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.12)) {
+    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.1)) {
       picked.push(c);
-      if (picked.length >= 6) break;
+      if (picked.length >= 8) break;
     }
   }
   if (picked.length < 2) return [];
 
   const matched = [];
   const ctx = postcode || municipality || 'Danmark';
-  for (const c of picked.slice(0, 4)) {
-    const q = `${c.text} ${ctx}`;
-    let hits = await photonSearchDk(q, 5);
-    if (!hits.length) hits = await nominatimSearchDk(q, 4);
-    const cLow = c.text.toLowerCase();
-    const close = hits
-      .filter((h) => {
-        const d = distMetersSimple(h, anchorCenter);
-        const nm = String(h.name || '').toLowerCase();
-        return d <= 16000 && (nm === cLow || nm.includes(cLow) || cLow.includes(nm));
-      })
-      .sort((a, b) => {
-        const aPlace = /village|hamlet|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
-        const bPlace = /village|hamlet|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
-        return aPlace - bPlace || distMetersSimple(a, anchorCenter) - distMetersSimple(b, anchorCenter);
-      });
-    if (close.length) {
+  for (const c of picked.slice(0, 7)) {
+    const variants = [c.text, ...danishSpellingVariants(c.text)];
+    let bestClose = null;
+    for (const v of variants) {
+      const q = `${v} ${ctx}`;
+      let hits = await photonSearchDk(q, 5);
+      if (!hits.length) hits = await nominatimSearchDk(q, 5);
+      const vLow = v.toLowerCase();
+      const close = hits
+        .filter((h) => {
+          const d = distMetersSimple(h, anchorCenter);
+          const nm = String(h.name || '').toLowerCase();
+          return d <= 16000 && (nm === vLow || nm.includes(vLow) || vLow.includes(nm));
+        })
+        .sort((a, b) => {
+          const aPlace = /village|hamlet|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
+          const bPlace = /village|hamlet|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
+          return aPlace - bPlace || distMetersSimple(a, anchorCenter) - distMetersSimple(b, anchorCenter);
+        });
+      if (close.length) {
+        bestClose = close[0];
+        break;
+      }
+    }
+    if (bestClose) {
       matched.push({
         text: c.text,
         planPt: { x: c.nx, y: c.ny },
-        geoPt: { lat: close[0].lat, lon: close[0].lon },
-        isPlace: /village|hamlet|town|suburb|city|locality/i.test(close[0].type),
+        geoPt: { lat: bestClose.lat, lon: bestClose.lon },
+        isPlace: /village|hamlet|town|suburb|city|locality/i.test(bestClose.type),
       });
     }
   }

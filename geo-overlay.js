@@ -156,6 +156,120 @@ export function selectBestAutoTransform(matchedLabels) {
   return bestTf;
 }
 
+function haversineMeters(a, b) {
+  const R = 6371000;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLon = ((b.lon - a.lon) * Math.PI) / 180;
+  const lat1 = (a.lat * Math.PI) / 180;
+  const lat2 = (b.lat * Math.PI) / 180;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+// Project CV-detected red closure vectors/segments and O45 barrier clusters through a verified Helmert transform
+// into GPS polylines + refined closure center (ignoring legend/margin noise outside the map frame).
+export function projectClosureThroughTransform(
+  tf,
+  { redVectors = [], redSegments = [], o45Candidates = [] } = {},
+  { anchorCenter = null, maxDistFromAnchorM = 4000 } = {}
+) {
+  if (!tf) return null;
+  const inMapFrame = (nx, ny) => nx >= 0.04 && nx <= 0.86 && ny >= 0.05 && ny <= 0.88;
+
+  const projectSegList = (list) => {
+    const out = [];
+    for (const seg of list || []) {
+      const pts = Array.isArray(seg?.points) ? seg.points : [];
+      if (pts.length < 2) continue;
+      let sx = 0, sy = 0;
+      for (const [nx, ny] of pts) {
+        sx += nx;
+        sy += ny;
+      }
+      const cx = sx / pts.length;
+      const cy = sy / pts.length;
+      if (!inMapFrame(cx, cy)) continue;
+      const geoPts = pts
+        .map(([nx, ny]) => planToLatLon(tf, nx, ny))
+        .filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon));
+      if (geoPts.length < 2) continue;
+      let lenM = 0;
+      for (let i = 1; i < geoPts.length; i++) {
+        lenM += haversineMeters(geoPts[i - 1], geoPts[i]);
+      }
+      if (lenM < 12 || lenM > 4500) continue;
+      const mid = geoPts[Math.floor(geoPts.length / 2)];
+      if (anchorCenter && haversineMeters(mid, anchorCenter) > maxDistFromAnchorM) continue;
+      out.push({
+        coords: geoPts.map((p) => [p.lat, p.lon]),
+        mid,
+        lenM,
+        weight: (seg.pixelCount || lenM) + lenM * 2,
+      });
+    }
+    return out.sort((a, b) => b.weight - a.weight);
+  };
+
+  let projected = projectSegList(redVectors);
+  let source = 'pdf-red-vector';
+  if (!projected.length) {
+    projected = projectSegList(redSegments);
+    source = 'hsv-red-line';
+  }
+
+  // Also project O45 barrier clusters inside the map frame
+  const geoO45 = [];
+  for (const c of o45Candidates || []) {
+    if (!inMapFrame(c.nx, c.ny)) continue;
+    const g = planToLatLon(tf, c.nx, c.ny);
+    if (!g) continue;
+    if (anchorCenter && haversineMeters(g, anchorCenter) > maxDistFromAnchorM) continue;
+    geoO45.push(g);
+  }
+
+  if (projected.length) {
+    // Keep top closure segments that belong to the same work zone (within 600 m of the strongest segment)
+    const primary = projected[0];
+    const kept = [primary];
+    for (const s of projected.slice(1)) {
+      if (kept.length >= 3) break;
+      if (haversineMeters(primary.mid, s.mid) <= 600) kept.push(s);
+    }
+    const avgLat = kept.reduce((acc, s) => acc + s.mid.lat, 0) / kept.length;
+    const avgLon = kept.reduce((acc, s) => acc + s.mid.lon, 0) / kept.length;
+    return {
+      center: { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)) },
+      segments: kept.map((s) => s.coords),
+      source,
+    };
+  }
+
+  if (geoO45.length >= 2) {
+    // Find compact cluster of O45 barriers (avoid single stray corner detections)
+    let bestPair = null;
+    let bestSpan = 0;
+    for (let i = 0; i < geoO45.length; i++) {
+      for (let j = i + 1; j < geoO45.length; j++) {
+        const d = haversineMeters(geoO45[i], geoO45[j]);
+        if (d >= 18 && d <= 2000 && d > bestSpan) {
+          bestSpan = d;
+          bestPair = [geoO45[i], geoO45[j]];
+        }
+      }
+    }
+    if (bestPair) {
+      const avgLat = geoO45.reduce((acc, p) => acc + p.lat, 0) / geoO45.length;
+      const avgLon = geoO45.reduce((acc, p) => acc + p.lon, 0) / geoO45.length;
+      return {
+        center: { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)) },
+        segments: [bestPair.map((p) => [p.lat, p.lon])],
+        source: 'o45-barriers',
+      };
+    }
+  }
+  return null;
+}
+
 // Compute a Leaflet-compatible rotated/scaled transparent Canvas overlay layer
 // (works for any rotation angle 0..360° and preserves click-through pointer-events: none)
 export function createRotatedPlanLeafletLayer(L, imageEl, transform, { opacity = 0.62 } = {}) {

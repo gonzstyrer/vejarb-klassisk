@@ -25,8 +25,9 @@ import {
   TITLE_BLOCK_CROPS,
   MAP_OCR_TILES,
   applyWhiteAnchoredContrast,
+  extractOcrMapLabelsFromBlocks,
 } from '../doc-extract.js';
-import { computeHelmertTransform, selectBestAutoTransform } from '../geo-overlay.js';
+import { computeHelmertTransform, selectBestAutoTransform, projectClosureThroughTransform } from '../geo-overlay.js';
 import { extractPdfRedVectorPaths, detectClosureFeaturesFromImageData } from '../cv-detect.js';
 import {
   normalizeCaseRecord,
@@ -159,13 +160,22 @@ async function runNodeTiledMapOcr(page, cacheKey = '') {
   const { canvas } = await renderPdfPageToCanvas(page, 3200);
   await tesseractWorker.setParameters({ tessedit_pageseg_mode: '11' });
   const parts = [];
+  const mapLabels = [];
+  const seenLabel = new Set();
   for (const tile of MAP_OCR_TILES) {
     const sub = makeNodeOcrSubCanvas(canvas, 0, tile, 1800, { whiteAnchored: true });
-    const res = await tesseractWorker.recognize(sub.toBuffer('image/png'));
+    const res = await tesseractWorker.recognize(sub.toBuffer('image/png'), {}, { blocks: true });
     const txt = cleanOcrText(res?.data?.text || '');
     if (txt) parts.push(txt);
+    for (const lb of extractOcrMapLabelsFromBlocks(res?.data?.blocks || [], tile, sub.width, sub.height)) {
+      const k = lb.text.toLowerCase();
+      if (!seenLabel.has(k)) {
+        seenLabel.add(k);
+        mapLabels.push(lb);
+      }
+    }
   }
-  const out = { text: parts.join('\n') };
+  const out = { text: parts.join('\n'), mapLabels };
   if (cacheKey) {
     ocrCache[cacheKey] = out;
     ocrCacheDirty = true;
@@ -258,126 +268,175 @@ async function runSingleCase(rec, matchedFile) {
   let textInfo = { fullText: '', titleBlockText: '', mapLabels: [], charCount: 0 };
   let geoPdf = null;
   let ocrText = '';
+  let ocrMapLabels = [];
+  let redVectors = [];
+  let cachedCv = null;
+  let pdf = null;
+  let loadingTask = null;
+  let page = null;
 
-  if (matchedFile.toLowerCase().endsWith('.pdf')) {
-    const rawBuf = fs.readFileSync(matchedFile);
-    const arrayBuf = rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength);
-    geoPdf = extractGeoPdfFromBytes(arrayBuf);
+  try {
+    if (matchedFile.toLowerCase().endsWith('.pdf')) {
+      const rawBuf = fs.readFileSync(matchedFile);
+      const arrayBuf = rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength);
+      geoPdf = extractGeoPdfFromBytes(arrayBuf);
 
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(rawBuf),
-      verbosity: pdfjsLib.VerbosityLevel.ERRORS,
-      useSystemFonts: true,
-    });
-    const pdf = await loadingTask.promise;
-    const page = await pdf.getPage(1);
-    textInfo = await extractPdfTextWithLayout(page);
-    pred.pdfChars = textInfo.charCount;
+      loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(rawBuf),
+        verbosity: pdfjsLib.VerbosityLevel.ERRORS,
+        useSystemFonts: true,
+      });
+      pdf = await loadingTask.promise;
+      page = await pdf.getPage(1);
+      textInfo = await extractPdfTextWithLayout(page);
+      pred.pdfChars = textInfo.charCount;
 
-    try {
-      const vecs = await extractPdfRedVectorPaths(page, pdfjsLib);
-      pred.vectorRedCount = vecs.length;
-    } catch {}
-
-    const prelimParsed = parseDanishClosureText(
-      [textInfo.titleBlockText, textInfo.fullText].filter(Boolean).join('\n'),
-      rec.fileName
-    );
-    const needsMapOcr =
-      textInfo.charCount < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2);
-
-    const stat = fs.statSync(matchedFile);
-    const ocrKey = `${OCR_CACHE_VERSION}|${path.basename(matchedFile)}|${stat.size}`;
-    const hasCachedOcr = Object.prototype.hasOwnProperty.call(ocrCache, ocrKey);
-
-    if (USE_OCR && needsMapOcr && hasCachedOcr && !USE_CV) {
-      ocrText = ocrCache[ocrKey].text;
-      pred.usedOcr = true;
-    } else if (USE_CV || (USE_OCR && needsMapOcr)) {
       try {
-        const { canvas, ctx } = await renderPdfPageToCanvas(page);
-        if (USE_CV) {
-          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const cv = detectClosureFeaturesFromImageData(imgData);
-          pred.pixelRedCount = cv.redSegments.length;
-          pred.o45Count = cv.o45Candidates.length;
-          pred.yellowSignCount = (cv.yellowSigns || []).length;
-        }
-        if (USE_OCR && needsMapOcr) {
-          const ocr = await runNodeDanishOcr(canvas, ocrKey);
-          ocrText = ocr.text;
-          pred.usedOcr = true;
-        }
+        redVectors = await extractPdfRedVectorPaths(page, pdfjsLib);
+        pred.vectorRedCount = redVectors.length;
       } catch {}
-    }
 
-    // Pass 4: Tiled high-contrast map OCR when standard OCR still found no coords and < 2 streets without postcode
-    if (USE_OCR && needsMapOcr) {
-      const afterStd = parseDanishClosureText(
-        [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n'),
+      const prelimParsed = parseDanishClosureText(
+        [textInfo.titleBlockText, textInfo.fullText].filter(Boolean).join('\n'),
         rec.fileName
       );
-      if (!afterStd.coords && (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 2 && !afterStd.postcode))) {
+      const needsMapOcr =
+        textInfo.charCount < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2);
+
+      const stat = fs.statSync(matchedFile);
+      const ocrKey = `${OCR_CACHE_VERSION}|${path.basename(matchedFile)}|${stat.size}`;
+      const hasCachedOcr = Object.prototype.hasOwnProperty.call(ocrCache, ocrKey);
+
+      if (USE_OCR && needsMapOcr && hasCachedOcr && !USE_CV) {
+        ocrText = ocrCache[ocrKey].text;
+        pred.usedOcr = true;
+      } else if (USE_CV || (USE_OCR && needsMapOcr)) {
         try {
-          const tileKey = `ocr_tiles_v1|${path.basename(matchedFile)}|${stat.size}`;
-          const tileOcr = await runNodeTiledMapOcr(page, tileKey);
-          if (tileOcr?.text) {
-            ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
+          const { canvas, ctx } = await renderPdfPageToCanvas(page);
+          if (USE_CV) {
+            cachedCv = detectClosureFeaturesFromImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
+            pred.pixelRedCount = cachedCv.redSegments.length;
+            pred.o45Count = cachedCv.o45Candidates.length;
+            pred.yellowSignCount = (cachedCv.yellowSigns || []).length;
+          }
+          if (USE_OCR && needsMapOcr) {
+            const ocr = await runNodeDanishOcr(canvas, ocrKey);
+            ocrText = ocr.text;
             pred.usedOcr = true;
           }
         } catch {}
       }
-    }
 
-    if (typeof pdf.destroy === 'function') await pdf.destroy();
-    else if (typeof loadingTask.destroy === 'function') await loadingTask.destroy();
-  }
-
-  const combinedText = [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n');
-  const parsed = parseDanishClosureText(combinedText, rec.fileName);
-  pred.primaryStreet = parsed.primaryStreet;
-  pred.postcode = parsed.postcode;
-  pred.city = parsed.city;
-  pred.municipality = parsed.municipality;
-
-  if (!OFFLINE) {
-    const resolved = await resolveClosureWithOpenGeo(parsed, { regionId: REGION });
-    pred.method = resolved.method;
-    pred.primaryStreet = resolved.primaryStreet || pred.primaryStreet;
-    pred.postcode = resolved.postcode || pred.postcode;
-    pred.city = resolved.city || pred.city;
-    pred.municipality = resolved.municipality || pred.municipality;
-    pred.center = resolved.center;
-    if (Array.isArray(resolved.endpoints) && resolved.endpoints.length >= 2) {
-      pred.autoSegments = [resolved.endpoints];
-    }
-
-    if (geoPdf?.isGeoPdf && geoPdf.corners.length >= 2 && geoPdf.lpts.length >= 2) {
-      const gTf = computeHelmertTransform(
-        geoPdf.lpts[0],
-        geoPdf.lpts[2] || geoPdf.lpts[1],
-        geoPdf.corners[0],
-        geoPdf.corners[2] || geoPdf.corners[1]
-      );
-      if (gTf) {
-        pred.autoOverlayLabel = 'GeoPDF';
-        if (geoPdf.center) {
-          pred.center = geoPdf.center;
-          pred.method = pred.method ? `${pred.method} + GeoPDF` : 'Automatisk GeoPDF';
+      // Pass 4: Tiled high-contrast map OCR when standard OCR still found no coords and < 2 streets without postcode
+      if (USE_OCR && needsMapOcr) {
+        const afterStd = parseDanishClosureText(
+          [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n'),
+          rec.fileName
+        );
+        if (!afterStd.coords && (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 2 && !afterStd.postcode))) {
+          try {
+            const tileKey = `ocr_tiles_v2|${path.basename(matchedFile)}|${stat.size}`;
+            const tileOcr = await runNodeTiledMapOcr(page, tileKey);
+            if (tileOcr?.text) {
+              ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
+              pred.usedOcr = true;
+            }
+            if (Array.isArray(tileOcr?.mapLabels)) {
+              ocrMapLabels = tileOcr.mapLabels;
+            }
+          } catch {}
         }
       }
-    } else if (textInfo.mapLabels?.length >= 2 && resolved.center) {
-      try {
-        const matched = await findAnchorPairsFromPdfLabels(textInfo.mapLabels, resolved.center, {
-          municipality: resolved.municipality,
-          postcode: resolved.postcode,
-        });
-        const autoTf = selectBestAutoTransform(matched);
-        if (autoTf) pred.autoOverlayLabel = autoTf.matchedPair.join(' + ');
-      } catch {}
     }
-  } else {
-    pred.method = parsed.primaryStreet ? 'offline-parser' : 'offline-tom';
+
+    const combinedText = [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n');
+    const parsed = parseDanishClosureText(combinedText, rec.fileName);
+    pred.primaryStreet = parsed.primaryStreet;
+    pred.postcode = parsed.postcode;
+    pred.city = parsed.city;
+    pred.municipality = parsed.municipality;
+
+    if (!OFFLINE) {
+      const resolved = await resolveClosureWithOpenGeo(parsed, { regionId: REGION });
+      pred.method = resolved.method;
+      pred.primaryStreet = resolved.primaryStreet || pred.primaryStreet;
+      pred.postcode = resolved.postcode || pred.postcode;
+      pred.city = resolved.city || pred.city;
+      pred.municipality = resolved.municipality || pred.municipality;
+      pred.center = resolved.center;
+      if (Array.isArray(resolved.endpoints) && resolved.endpoints.length >= 2) {
+        pred.autoSegments = [resolved.endpoints];
+      }
+
+      const ensureCvForProjection = async () => {
+        if (redVectors.length > 0) return { redVectors, redSegments: [], o45Candidates: [] };
+        if (!cachedCv && page) {
+          try {
+            const { canvas, ctx } = await renderPdfPageToCanvas(page, 1400);
+            cachedCv = detectClosureFeaturesFromImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
+            pred.pixelRedCount = cachedCv.redSegments.length;
+            pred.o45Count = cachedCv.o45Candidates.length;
+            pred.yellowSignCount = (cachedCv.yellowSigns || []).length;
+          } catch {}
+        }
+        return {
+          redVectors,
+          redSegments: cachedCv?.redSegments || [],
+          o45Candidates: cachedCv?.o45Candidates || [],
+        };
+      };
+
+      const allMapLabels = [...(textInfo.mapLabels || []), ...ocrMapLabels];
+
+      if (geoPdf?.isGeoPdf && geoPdf.corners.length >= 2 && geoPdf.lpts.length >= 2) {
+        const gTf = computeHelmertTransform(
+          geoPdf.lpts[0],
+          geoPdf.lpts[2] || geoPdf.lpts[1],
+          geoPdf.corners[0],
+          geoPdf.corners[2] || geoPdf.corners[1]
+        );
+        if (gTf) {
+          pred.autoOverlayLabel = 'GeoPDF';
+          const cvFeats = await ensureCvForProjection();
+          const proj = projectClosureThroughTransform(gTf, cvFeats, { anchorCenter: geoPdf.center || resolved.center });
+          if (proj?.center) {
+            pred.center = proj.center;
+            if (proj.segments?.length) pred.autoSegments = proj.segments;
+            pred.method = pred.method ? `${pred.method} + GeoPDF-CV` : 'Automatisk GeoPDF + CV';
+          } else if (geoPdf.center) {
+            pred.center = geoPdf.center;
+            pred.method = pred.method ? `${pred.method} + GeoPDF` : 'Automatisk GeoPDF';
+          }
+        }
+      } else if (allMapLabels.length >= 2 && resolved.center) {
+        try {
+          const matched = await findAnchorPairsFromPdfLabels(allMapLabels, resolved.center, {
+            municipality: resolved.municipality,
+            postcode: resolved.postcode,
+          });
+          const autoTf = selectBestAutoTransform(matched);
+          if (autoTf) {
+            pred.autoOverlayLabel = autoTf.matchedPair.join(' + ');
+            // When 3+ map labels verify the overlay geometry and no high-confidence location/line was already found,
+            // project CV-detected red lines / O45 barriers through the Helmert transform onto GPS!
+            if (autoTf.verifiedInliers >= 1 && resolved.confidence !== 'high') {
+              const cvFeats = await ensureCvForProjection();
+              const proj = projectClosureThroughTransform(autoTf, cvFeats, { anchorCenter: resolved.center });
+              if (proj?.center) {
+                pred.center = proj.center;
+                if (proj.segments?.length) pred.autoSegments = proj.segments;
+                pred.method = `${pred.method || 'OSM'} + Auto-overlay CV`;
+              }
+            }
+          }
+        } catch {}
+      }
+    } else {
+      pred.method = parsed.primaryStreet ? 'offline-parser' : 'offline-tom';
+    }
+  } finally {
+    if (pdf && typeof pdf.destroy === 'function') await pdf.destroy();
+    else if (loadingTask && typeof loadingTask.destroy === 'function') await loadingTask.destroy();
   }
 
   pred.durationMs = Date.now() - t0;

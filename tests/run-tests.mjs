@@ -26,6 +26,7 @@ import {
   latLonToPlan,
   getPlanCornerLatLons,
   selectBestAutoTransform,
+  projectClosureThroughTransform,
 } from '../geo-overlay.js';
 import {
   rgbToHsv,
@@ -314,6 +315,11 @@ await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 
     { text: 'Forkert', planPt: { x: 0.5, y: 0.5 }, geoPt: { lat: 55.67, lon: 12.56 }, isPlace: true },
   ]);
   assert.equal(autoBad, null, 'Inkonsekvent 3. kontrolpunkt skal afvises');
+  const proj = projectClosureThroughTransform(tf0, {
+    redSegments: [{ points: [[0.4, 0.45], [0.6, 0.55]], pixelCount: 250 }],
+  });
+  assert.ok(proj && proj.center && proj.segments.length === 1, 'Skal projektere CV-rød spærring gennem Helmert-transform til GPS');
+  assert.ok(Math.abs(proj.center.lat - gMid.lat) < 0.001 && Math.abs(proj.center.lon - gMid.lon) < 0.001);
 });
 
 await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele danske vejnavne', () => {
