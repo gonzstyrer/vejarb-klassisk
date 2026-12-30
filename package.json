@@ -7,9 +7,17 @@
   "scripts": {
     "start": "node server.js",
     "test": "node tests/run-tests.mjs",
-    "test:live": "node tests/run-tests.mjs --live"
+    "test:live": "node tests/run-tests.mjs --live",
+    "selftest": "node tests/selftest.mjs",
+    "selftest:fast": "node tests/selftest.mjs --offline",
+    "selftest:ocr": "node tests/selftest.mjs --ocr"
   },
   "engines": {
     "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "pdfjs-dist": "^6.5.438",
+    "tesseract.js": "^7.0.0"
   }
 }

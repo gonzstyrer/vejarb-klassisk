@@ -1,5 +1,6 @@
 .env
 node_modules/
+benchmark/
 .DS_Store
 Thumbs.db
 *.log

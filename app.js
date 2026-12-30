@@ -8,7 +8,7 @@ import {
   resolveClosureWithOpenGeo,
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
-} from './dk-parser.js?v=20261230e';
+} from './dk-parser.js?v=20261230f';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
@@ -1349,6 +1349,12 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
       );
       if (gTf) {
         autoOverlayLabel = 'Automatisk GeoPDF';
+        if (!resolved.center && active.geoPdf.center) {
+          resolved.center = active.geoPdf.center;
+          resolved.method = 'Automatisk GeoPDF';
+          resolved.confidence = 'high';
+          setCenter(active.geoPdf.center.lat, active.geoPdf.center.lon, 15);
+        }
         activatePlanOverlay(gTf, autoOverlayLabel, { autoProjectCv: true });
       }
     } else if (active?.textInfo?.mapLabels?.length >= 2 && resolved.center) {

@@ -166,6 +166,9 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
     pCadJunc.junctions.some(([a, b]) => (a === 'Lyngbro' && b === 'Vildsundvej') || (a === 'Vildsundvej' && b === 'Lyngbro')),
     'Skal fange skrå CAD-krydstekst som "Lyngbro Vildsundvej/"'
   );
+  const pDkChars = parseDanishClosureText('Spærring på Ørebrovej og Østergade, 9690 Fjerritslev © GeoDanmark');
+  assert.ok(pDkChars.streetCandidates.includes('Ørebrovej') && pDkChars.streetCandidates.includes('Østergade'), 'Danske vejnavne med Æ/Ø/Å må ikke få klippet forbogstavet');
+  assert.ok(!pDkChars.streetCandidates.includes('GeoDanmark'), 'Copyright-ord som GeoDanmark må ikke genkendes som vejnavn');
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
 });
 

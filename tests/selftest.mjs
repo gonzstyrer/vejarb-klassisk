@@ -1,0 +1,371 @@
+#!/usr/bin/env node
+// Lokal CLI-selvtest for vejarb-klassisk mod brugerens egne PDF'er + rettelser.json i benchmark/ (100 % uden AI)
+// Brug:
+//   npm run selftest            (fuld test med PDF-tekst, vektorer og OpenStreetMap-opslag)
+//   npm run selftest:fast       (lynhurtig offline parser- og PDF-test uden netværk)
+//   npm run selftest:ocr        (inkl. lokal dansk Tesseract OCR på billed-PDF'er)
+//   node tests/selftest.mjs --cv --filter Gislum --limit 5
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import {
+  parseDanishClosureText,
+  resolveClosureWithOpenGeo,
+  findAnchorPairsFromPdfLabels,
+  setGeoCacheHooks,
+} from '../dk-parser.js';
+import { extractPdfTextWithLayout, extractGeoPdfFromBytes } from '../doc-extract.js';
+import { computeHelmertTransform, selectBestAutoTransform } from '../geo-overlay.js';
+import { extractPdfRedVectorPaths, detectClosureFeaturesFromImageData } from '../cv-detect.js';
+import {
+  normalizeCaseRecord,
+  matchFileForCase,
+  evaluateCaseResult,
+  diffReports,
+  formatMarkdownReport,
+} from './selftest-core.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const BENCH_DIR = path.join(ROOT, 'benchmark');
+
+const args = process.argv.slice(2);
+const OFFLINE = args.includes('--offline');
+const USE_OCR = args.includes('--ocr');
+const USE_CV = args.includes('--cv') || USE_OCR;
+const filterIdx = args.indexOf('--filter');
+const FILTER = filterIdx >= 0 ? String(args[filterIdx + 1] || '').toLowerCase() : '';
+const limitIdx = args.indexOf('--limit');
+const LIMIT = limitIdx >= 0 ? Math.max(1, Number(args[limitIdx + 1]) || 999) : 999;
+
+function collectFilesRecursive(dir) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) out.push(...collectFilesRecursive(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+function loadBenchmarkCases() {
+  if (!fs.existsSync(BENCH_DIR)) {
+    throw new Error(`Mappen "${BENCH_DIR}" findes ikke endnu. Læg rettelser.json + PDF'er i benchmark/ og prøv igen.`);
+  }
+  const allFiles = collectFilesRecursive(BENCH_DIR);
+  const jsonFiles = allFiles.filter(
+    (f) => f.toLowerCase().endsWith('.json') && !path.basename(f).startsWith('last-report')
+  );
+  const planFiles = allFiles.filter((f) => /\.(?:pdf|png|jpe?g|webp)$/i.test(f));
+
+  const byId = new Map();
+  let idx = 0;
+  for (const jf of jsonFiles) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(jf, 'utf8'));
+      const list = Array.isArray(raw?.corrections) ? raw.corrections : Array.isArray(raw) ? raw : [];
+      for (const item of list) {
+        const rec = normalizeCaseRecord(item, idx++);
+        byId.set(rec.id, rec);
+      }
+    } catch (err) {
+      console.warn(`Kunne ikke læse ${path.basename(jf)}: ${err.message}`);
+    }
+  }
+  return { cases: [...byId.values()], planFiles };
+}
+
+let napiCanvasMod = null;
+let tesseractWorker = null;
+
+async function renderPdfPageToCanvas(page) {
+  if (!napiCanvasMod) napiCanvasMod = await import('@napi-rs/canvas');
+  const { createCanvas } = napiCanvasMod;
+  const baseVp = page.getViewport({ scale: 1 });
+  const scale = Math.min(2.2, 1600 / Math.max(baseVp.width, baseVp.height, 1));
+  const vp = page.getViewport({ scale });
+  const canvas = createCanvas(Math.max(1, Math.round(vp.width)), Math.max(1, Math.round(vp.height)));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  return { canvas, ctx };
+}
+
+async function runNodeDanishOcr(canvas) {
+  if (!tesseractWorker) {
+    const { createWorker } = await import('tesseract.js');
+    tesseractWorker = await createWorker('dan');
+  }
+  const pngBuf = canvas.toBuffer('image/png');
+  const res = await tesseractWorker.recognize(pngBuf);
+  return {
+    text: String(res?.data?.text || '').trim(),
+    confidence: Math.round(Number(res?.data?.confidence || 0)),
+  };
+}
+
+async function runSingleCase(rec, matchedFile) {
+  const t0 = Date.now();
+  const pred = {
+    matchedFile: matchedFile ? path.basename(matchedFile) : '',
+    pdfChars: 0,
+    usedOcr: false,
+    vectorRedCount: 0,
+    pixelRedCount: 0,
+    o45Count: 0,
+    yellowSignCount: 0,
+    center: null,
+    autoSegments: [],
+    autoOverlayLabel: '',
+    method: '',
+    primaryStreet: '',
+    postcode: '',
+    city: '',
+    municipality: '',
+    durationMs: 0,
+  };
+
+  if (!matchedFile) {
+    pred.durationMs = Date.now() - t0;
+    return evaluateCaseResult(rec, pred);
+  }
+
+  let textInfo = { fullText: '', titleBlockText: '', mapLabels: [], charCount: 0 };
+  let geoPdf = null;
+  let ocrText = '';
+
+  if (matchedFile.toLowerCase().endsWith('.pdf')) {
+    const rawBuf = fs.readFileSync(matchedFile);
+    const arrayBuf = rawBuf.buffer.slice(rawBuf.byteOffset, rawBuf.byteOffset + rawBuf.byteLength);
+    geoPdf = extractGeoPdfFromBytes(arrayBuf);
+
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(rawBuf),
+      verbosity: pdfjsLib.VerbosityLevel.ERRORS,
+      useSystemFonts: true,
+    });
+    const pdf = await loadingTask.promise;
+    const page = await pdf.getPage(1);
+    textInfo = await extractPdfTextWithLayout(page);
+    pred.pdfChars = textInfo.charCount;
+
+    try {
+      const vecs = await extractPdfRedVectorPaths(page, pdfjsLib);
+      pred.vectorRedCount = vecs.length;
+    } catch {}
+
+    const prelimParsed = parseDanishClosureText(
+      [textInfo.titleBlockText, textInfo.fullText].filter(Boolean).join('\n'),
+      rec.fileName
+    );
+    const needsMapOcr =
+      textInfo.charCount < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2);
+
+    if (USE_CV || (USE_OCR && needsMapOcr)) {
+      try {
+        const { canvas, ctx } = await renderPdfPageToCanvas(page);
+        if (USE_CV) {
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const cv = detectClosureFeaturesFromImageData(imgData);
+          pred.pixelRedCount = cv.redSegments.length;
+          pred.o45Count = cv.o45Candidates.length;
+          pred.yellowSignCount = (cv.yellowSigns || []).length;
+        }
+        if (USE_OCR && needsMapOcr) {
+          const ocr = await runNodeDanishOcr(canvas);
+          ocrText = ocr.text;
+          pred.usedOcr = true;
+        }
+      } catch {}
+    }
+
+    if (typeof pdf.destroy === 'function') await pdf.destroy();
+    else if (typeof loadingTask.destroy === 'function') await loadingTask.destroy();
+  }
+
+  const combinedText = [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n');
+  const parsed = parseDanishClosureText(combinedText, rec.fileName);
+  pred.primaryStreet = parsed.primaryStreet;
+  pred.postcode = parsed.postcode;
+  pred.city = parsed.city;
+  pred.municipality = parsed.municipality;
+
+  if (!OFFLINE) {
+    const resolved = await resolveClosureWithOpenGeo(parsed);
+    pred.method = resolved.method;
+    pred.primaryStreet = resolved.primaryStreet || pred.primaryStreet;
+    pred.postcode = resolved.postcode || pred.postcode;
+    pred.city = resolved.city || pred.city;
+    pred.municipality = resolved.municipality || pred.municipality;
+    pred.center = resolved.center;
+    if (Array.isArray(resolved.endpoints) && resolved.endpoints.length >= 2) {
+      pred.autoSegments = [resolved.endpoints];
+    }
+
+    if (geoPdf?.isGeoPdf && geoPdf.corners.length >= 2 && geoPdf.lpts.length >= 2) {
+      const gTf = computeHelmertTransform(
+        geoPdf.lpts[0],
+        geoPdf.lpts[2] || geoPdf.lpts[1],
+        geoPdf.corners[0],
+        geoPdf.corners[2] || geoPdf.corners[1]
+      );
+      if (gTf) {
+        pred.autoOverlayLabel = 'GeoPDF';
+        if (geoPdf.center) {
+          pred.center = geoPdf.center;
+          pred.method = pred.method ? `${pred.method} + GeoPDF` : 'Automatisk GeoPDF';
+        }
+      }
+    } else if (textInfo.mapLabels?.length >= 2 && resolved.center) {
+      try {
+        const matched = await findAnchorPairsFromPdfLabels(textInfo.mapLabels, resolved.center, {
+          municipality: resolved.municipality,
+          postcode: resolved.postcode,
+        });
+        const autoTf = selectBestAutoTransform(matched);
+        if (autoTf) pred.autoOverlayLabel = autoTf.matchedPair.join(' + ');
+      } catch {}
+    }
+  } else {
+    pred.method = parsed.primaryStreet ? 'offline-parser' : 'offline-tom';
+  }
+
+  pred.durationMs = Date.now() - t0;
+  return evaluateCaseResult(rec, pred);
+}
+
+async function main() {
+  // Load persistent local geocode cache so repeated selftest runs are fast and avoid public API rate limits
+  const cachePath = path.join(BENCH_DIR, 'geocode-cache.json');
+  let diskCache = {};
+  let cacheDirty = false;
+  if (fs.existsSync(cachePath)) {
+    try {
+      diskCache = JSON.parse(fs.readFileSync(cachePath, 'utf8')) || {};
+    } catch {}
+  }
+  setGeoCacheHooks({
+    get: (k) => (Object.prototype.hasOwnProperty.call(diskCache, k) ? diskCache[k] : undefined),
+    set: (k, v) => {
+      diskCache[k] = v;
+      cacheDirty = true;
+    },
+  });
+
+  const { cases, planFiles } = loadBenchmarkCases();
+  let selected = cases;
+  if (FILTER) {
+    selected = selected.filter(
+      (c) => c.fileName.toLowerCase().includes(FILTER) || c.gtAddress.toLowerCase().includes(FILTER)
+    );
+  }
+  selected = selected.slice(0, LIMIT);
+
+  const mode = OFFLINE ? 'offline' : USE_OCR ? 'live + OCR + CV' : USE_CV ? 'live + CV' : 'live';
+  console.log(`\n=== vejarb-klassisk SELVTEST (${selected.length} sager · tilstand: ${mode}) ===\n`);
+
+  const results = [];
+  const icon = { pass: 'PASS', near: 'NEAR', fail: 'FAIL' };
+
+  for (let i = 0; i < selected.length; i++) {
+    const rec = selected[i];
+    const matchedFile = matchFileForCase(rec, planFiles);
+    const res = await runSingleCase(rec, matchedFile);
+    results.push(res);
+
+    const distTxt = res.effectiveLocErrM != null ? `${String(res.effectiveLocErrM).padStart(6)} m` : '     —  ';
+    const autoTxt =
+      res.autoLineDistM != null
+        ? `Linje(${res.autoLineDistM}m)`
+        : res.hasAutoOverlay
+          ? 'Overlay'
+          : '—';
+    const foundTxt = [res.foundStreet, res.foundPostcode, res.foundCity || res.foundMunicipality]
+      .filter(Boolean)
+      .join(', ')
+      .slice(0, 32);
+    console.log(
+      `[${icon[res.status]}] ${String(i + 1).padStart(2)}/${selected.length} | ${res.fileName.slice(0, 30).padEnd(30)} | ${distTxt} | ${autoTxt.padEnd(11)} | ${foundTxt.padEnd(32)} | ${res.failReason || res.method}`
+    );
+
+    // Persist disk cache every 5 cases so progress is never lost
+    if (cacheDirty && (i + 1) % 5 === 0) {
+      try {
+        fs.writeFileSync(cachePath, JSON.stringify(diskCache), 'utf8');
+        cacheDirty = false;
+      } catch {}
+    }
+
+    // Gentle pacing against public OSM endpoints (Photon/Nominatim/Overpass)
+    if (!OFFLINE && i < selected.length - 1) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+
+  if (cacheDirty) {
+    try {
+      fs.writeFileSync(cachePath, JSON.stringify(diskCache), 'utf8');
+    } catch {}
+  }
+  if (tesseractWorker) {
+    try {
+      await tesseractWorker.terminate();
+    } catch {}
+  }
+
+  const counts = {
+    total: results.length,
+    pass: results.filter((r) => r.status === 'pass').length,
+    near: results.filter((r) => r.status === 'near').length,
+    fail: results.filter((r) => r.status === 'fail').length,
+    autoLine: results.filter((r) => r.autoLineDistM != null).length,
+    autoOverlay: results.filter((r) => r.hasAutoOverlay).length,
+  };
+  const passRatePct = counts.total ? Math.round((counts.pass / counts.total) * 100) : 0;
+
+  const prevJsonPath = path.join(BENCH_DIR, 'last-report.json');
+  let prevReport = null;
+  if (fs.existsSync(prevJsonPath)) {
+    try {
+      prevReport = JSON.parse(fs.readFileSync(prevJsonPath, 'utf8'));
+    } catch {}
+  }
+  const diff = !FILTER && LIMIT >= cases.length && !OFFLINE ? diffReports(results, prevReport) : null;
+
+  const report = {
+    runAt: new Date().toISOString(),
+    mode,
+    counts,
+    passRatePct,
+    diff,
+    results,
+  };
+
+  if (!FILTER && LIMIT >= cases.length && !OFFLINE) {
+    fs.writeFileSync(prevJsonPath, JSON.stringify(report, null, 2), 'utf8');
+    fs.writeFileSync(path.join(BENCH_DIR, 'last-report.md'), formatMarkdownReport(report), 'utf8');
+  }
+
+  console.log('\n----------------------------------------------------------------');
+  console.log(
+    `SAMLET: ${counts.pass}/${counts.total} ramt rigtig vej (${passRatePct} %), ${counts.near} nærliggende (< 3 km), ${counts.fail} fejlet`
+  );
+  console.log(`Auto-tegnet linje: ${counts.autoLine} | Auto-overlay: ${counts.autoOverlay}`);
+  if (diff) {
+    console.log(`Diff mod forrige kørsel: +${diff.improved} forbedret, -${diff.regressed} regressioner`);
+    for (const d of diff.details) console.log(`  ${d}`);
+  }
+  if (!FILTER && LIMIT >= cases.length && !OFFLINE) {
+    console.log(`Rapport gemt i benchmark/last-report.md`);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

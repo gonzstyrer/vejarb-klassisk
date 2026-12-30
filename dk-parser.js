@@ -135,8 +135,12 @@ export function extractMentionedDistanceMeters(text) {
 const ROAD_SUFFIXES =
   '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|vangen|vang|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade|gr[øo]ningen)';
 
+// Unicode-safe word boundary for Danish letters (JS \b fails before Æ/Ø/Å and clipped "Ørebrovej" -> "rebrovej"!)
+const DK_WB_START = '(?<![A-Za-zÆØÅæøå0-9])';
+const DK_WB_END = '(?![A-Za-zÆØÅæøå0-9])';
+
 const STREET_WORD_RE = new RegExp(
-  `\\b((?:(?:Gl\\.|Gammel|Ny|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.)\\s+)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES})\\b`,
+  `${DK_WB_START}((?:(?:Gl\\.|Gammel|Ny|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.)\\s+)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES})${DK_WB_END}`,
   'gi'
 );
 
@@ -164,6 +168,14 @@ const NOISE_STREET_WORDS = new Set([
   'spærretvej',
   'lukketvej',
   'gennemkørsel',
+  'geodanmark',
+  'danmark',
+  'nordjylland',
+  'midtjylland',
+  'syddanmark',
+  'sjælland',
+  'hovedstaden',
+  'trafikselskab',
 ]);
 
 function normalizeStreetToken(s) {
@@ -447,20 +459,83 @@ export function parseDanishClosureText(rawText, fileName = '') {
   };
 }
 
-// --- Open, free, token-free geocoding: Photon (Komoot/OSM) + Nominatim (OSM) ---
+// --- Open, free, token-free geocoding: Photon (Komoot/OSM) + Nominatim (OSM) with caching & gentle throttling ---
 
-async function fetchJsonSafe(url, timeoutMs = 8500, headers = null) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const resp = await fetch(url, { signal: ctrl.signal, headers: headers || undefined });
-    if (!resp.ok) return null;
-    return await resp.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+const geoCache = new Map();
+let externalGeoCacheHooks = null;
+
+export function setGeoCacheHooks(hooks) {
+  externalGeoCacheHooks = hooks || null;
+}
+
+const IS_NODE_ENV = typeof process !== 'undefined' && Boolean(process.versions?.node);
+let lastNomRequestAt = 0;
+let photonFailStreak = 0;
+let photonDisabledUntil = 0;
+
+async function fetchJsonSafe(url, timeoutMs = 6500, headers = null) {
+  const cacheKey = String(url);
+  if (geoCache.has(cacheKey)) return geoCache.get(cacheKey);
+  if (externalGeoCacheHooks?.get) {
+    const ext = externalGeoCacheHooks.get(cacheKey);
+    if (ext !== undefined) {
+      geoCache.set(cacheKey, ext);
+      return ext;
+    }
   }
+
+  const isPhoton = url.startsWith(PHOTON_BASE);
+  if (isPhoton && Date.now() < photonDisabledUntil) return null;
+
+  const isNominatim = url.startsWith(NOMINATIM_BASE);
+  if (isNominatim) {
+    const wait = Math.max(0, 1050 - (Date.now() - lastNomRequestAt));
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    lastNomRequestAt = Date.now();
+  }
+
+  const reqHeaders = { ...(headers || {}) };
+  if (IS_NODE_ENV && !reqHeaders['User-Agent']) {
+    reqHeaders['User-Agent'] = 'vejarb-klassisk/1.0 (local-selftest)';
+  }
+
+  const effectiveTimeout = isPhoton ? Math.min(timeoutMs, 2600) : timeoutMs;
+  const maxAttempts = isPhoton ? 1 : 2;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), effectiveTimeout);
+    try {
+      const resp = await fetch(url, { signal: ctrl.signal, headers: Object.keys(reqHeaders).length ? reqHeaders : undefined });
+      clearTimeout(timer);
+      if (resp.ok) {
+        if (isPhoton) photonFailStreak = 0;
+        const json = await resp.json();
+        geoCache.set(cacheKey, json);
+        if (externalGeoCacheHooks?.set) externalGeoCacheHooks.set(cacheKey, json);
+        return json;
+      }
+      if (isPhoton) {
+        photonFailStreak++;
+        if (photonFailStreak >= 2) photonDisabledUntil = Date.now() + 180_000;
+        return null;
+      }
+      if (resp.status === 429 || resp.status >= 500) {
+        await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+        continue;
+      }
+      return null;
+    } catch {
+      clearTimeout(timer);
+      if (isPhoton) {
+        photonFailStreak++;
+        if (photonFailStreak >= 2) photonDisabledUntil = Date.now() + 180_000;
+        return null;
+      }
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  return null;
 }
 
 function distMetersSimple(a, b) {
@@ -617,12 +692,13 @@ export async function lookupStreetDisambiguated(
   const textLow = String(rawText || '').toLowerCase();
   const neighbors = (otherStreets || [])
     .filter((s) => s && s.toLowerCase() !== stLow)
-    .slice(0, 4);
-  const neighborHits = (
-    await Promise.all(
-      neighbors.map((ns) => photonSearchDk([ns, postcode || municipality].filter(Boolean).join(' '), 6))
-    )
-  ).flat();
+    .slice(0, 3);
+  const neighborHits = [];
+  for (const ns of neighbors) {
+    const nq = [ns, postcode || municipality].filter(Boolean).join(' ');
+    const h = (await photonSearchDk(nq, 5)).length ? await photonSearchDk(nq, 5) : await nominatimSearchDk(nq, 4);
+    neighborHits.push(...h);
+  }
 
   let best = pool[0];
   let bestScore = -1;
@@ -842,33 +918,31 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
 
   const matched = [];
   const ctx = postcode || municipality || 'Danmark';
-  await Promise.all(
-    picked.map(async (c) => {
-      const hits = await photonSearchDk(`${c.text} ${ctx}`, 5);
-      // Keep only hits within 16 km of the verified anchorCenter and matching the label name closely
-      const cLow = c.text.toLowerCase();
-      const close = hits
-        .filter((h) => {
-          const d = distMetersSimple(h, anchorCenter);
-          const nm = String(h.name || '').toLowerCase();
-          return d <= 16000 && (nm === cLow || nm.includes(cLow) || cLow.includes(nm));
-        })
-        .sort((a, b) => {
-          // Prefer point-like settlements (village/hamlet/town/suburb) over long roads
-          const aPlace = /village|hamlet|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
-          const bPlace = /village|hamlet|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
-          return aPlace - bPlace || distMetersSimple(a, anchorCenter) - distMetersSimple(b, anchorCenter);
-        });
-      if (close.length) {
-        matched.push({
-          text: c.text,
-          planPt: { x: c.nx, y: c.ny },
-          geoPt: { lat: close[0].lat, lon: close[0].lon },
-          isPlace: /village|hamlet|town|suburb|city|locality/i.test(close[0].type),
-        });
-      }
-    })
-  );
+  for (const c of picked.slice(0, 4)) {
+    const q = `${c.text} ${ctx}`;
+    let hits = await photonSearchDk(q, 5);
+    if (!hits.length) hits = await nominatimSearchDk(q, 4);
+    const cLow = c.text.toLowerCase();
+    const close = hits
+      .filter((h) => {
+        const d = distMetersSimple(h, anchorCenter);
+        const nm = String(h.name || '').toLowerCase();
+        return d <= 16000 && (nm === cLow || nm.includes(cLow) || cLow.includes(nm));
+      })
+      .sort((a, b) => {
+        const aPlace = /village|hamlet|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
+        const bPlace = /village|hamlet|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
+        return aPlace - bPlace || distMetersSimple(a, anchorCenter) - distMetersSimple(b, anchorCenter);
+      });
+    if (close.length) {
+      matched.push({
+        text: c.text,
+        planPt: { x: c.nx, y: c.ny },
+        geoPt: { lat: close[0].lat, lon: close[0].lon },
+        isPlace: /village|hamlet|town|suburb|city|locality/i.test(close[0].type),
+      });
+    }
+  }
 
   return matched;
 }
