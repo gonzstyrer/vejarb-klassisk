@@ -22,6 +22,7 @@ import {
   latLonToMercator,
   mercatorToLatLon,
   computeHelmertTransform,
+  computeHelmertLeastSquares,
   planToLatLon,
   latLonToPlan,
   getPlanCornerLatLons,
@@ -320,6 +321,13 @@ await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 
   });
   assert.ok(proj && proj.center && proj.segments.length === 1, 'Skal projektere CV-rød spærring gennem Helmert-transform til GPS');
   assert.ok(Math.abs(proj.center.lat - gMid.lat) < 0.001 && Math.abs(proj.center.lon - gMid.lon) < 0.001);
+  const lsTf = computeHelmertLeastSquares([
+    { planPt: { x: 0.1, y: 0.2 }, geoPt: gA },
+    { planPt: { x: 0.9, y: 0.8 }, geoPt: gB },
+    { planPt: { x: 0.5, y: 0.5 }, geoPt: gC },
+  ]);
+  const lsMid = planToLatLon(lsTf, 0.5, 0.5);
+  assert.ok(lsMid && Math.abs(lsMid.lat - gMid.lat) < 0.0001 && Math.abs(lsMid.lon - gMid.lon) < 0.0001, 'Mindste-kvadraters Helmert-fit skal ramme centrum præcist');
 });
 
 await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele danske vejnavne', () => {

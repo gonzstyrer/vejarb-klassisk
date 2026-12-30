@@ -104,7 +104,65 @@ export function getPlanCornerLatLons(transform, width = 1, height = 1) {
   };
 }
 
-// Pick the best consistent Helmert transform from 2+ matched map labels (auto-verified with 3rd point when available)
+// Closed-form least-squares 2D Helmert (similarity) transform over N >= 2 inlier pairs { planPt:{x,y}, geoPt:{lat,lon} }
+// Minimizes sum of squared Mercator residuals globally without distortion/shear, averaging out individual street-midpoint noise!
+export function computeHelmertLeastSquares(pairs) {
+  if (!Array.isArray(pairs) || pairs.length < 2) return null;
+  if (pairs.length === 2) {
+    return computeHelmertTransform(pairs[0].planPt, pairs[1].planPt, pairs[0].geoPt, pairs[1].geoPt);
+  }
+  const n = pairs.length;
+  const pts = pairs.map((p) => {
+    const m = latLonToMercator(p.geoPt.lat, p.geoPt.lon);
+    return { x: Number(p.planPt.x), y: Number(p.planPt.y), X: m.x, Y: -m.y };
+  });
+  let mx = 0, my = 0, mX = 0, mY = 0;
+  for (const p of pts) {
+    mx += p.x;
+    my += p.y;
+    mX += p.X;
+    mY += p.Y;
+  }
+  mx /= n;
+  my /= n;
+  mX /= n;
+  mY /= n;
+
+  let denom = 0, numA = 0, numB = 0;
+  for (const p of pts) {
+    const u = p.x - mx;
+    const v = p.y - my;
+    const U = p.X - mX;
+    const V = p.Y - mY;
+    denom += u * u + v * v;
+    numA += u * U + v * V;
+    numB += u * V - v * U;
+  }
+  if (!Number.isFinite(denom) || denom < 1e-6) return null;
+  const a = numA / denom;
+  const b = numB / denom;
+  const tx = mX - (a * mx - b * my);
+  const ty = mY - (b * mx + a * my);
+  const scaleMPerUnit = Math.hypot(a, b);
+  if (!Number.isFinite(scaleMPerUnit) || scaleMPerUnit < 10) return null;
+  const rotationRad = Math.atan2(b, a);
+  const rotationDeg = (((rotationRad * 180) / Math.PI) % 360 + 360) % 360;
+  return {
+    a,
+    b,
+    tx,
+    ty,
+    scaleMPerUnit,
+    rotationRad,
+    rotationDeg: Number(rotationDeg.toFixed(2)),
+    p1: { ...pairs[0].planPt },
+    p2: { ...pairs[1].planPt },
+    g1: { ...pairs[0].geoPt },
+    g2: { ...pairs[1].geoPt },
+  };
+}
+
+// Pick the best consistent Helmert transform from 2+ matched map labels (RANSAC seed + least-squares refit over all inliers)
 export function selectBestAutoTransform(matchedLabels) {
   if (!Array.isArray(matchedLabels) || matchedLabels.length < 2) return null;
   let bestTf = null;
@@ -125,7 +183,7 @@ export function selectBestAutoTransform(matchedLabels) {
       let score = planDist * 10 + (a.isPlace ? 3 : 0) + (b.isPlace ? 3 : 0) - (distFrom0 > 35 ? 2 : 0);
 
       // Verify against all remaining labels (consistency check!)
-      let inliers = 0;
+      const inlierSet = [a, b];
       if (matchedLabels.length >= 3) {
         const tolM = Math.max(180, tf.scaleMPerUnit * 0.16);
         for (let k = 0; k < matchedLabels.length; k++) {
@@ -136,12 +194,12 @@ export function selectBestAutoTransform(matchedLabels) {
           const m2 = latLonToMercator(matchedLabels[k].geoPt.lat, matchedLabels[k].geoPt.lon);
           const errM = Math.hypot(m1.x - m2.x, m1.y - m2.y);
           if (errM <= tolM) {
-            inliers++;
+            inlierSet.push(matchedLabels[k]);
             score += 12 - (errM / tolM) * 4;
           }
         }
         // Require at least 1 consistent 3rd point when 3+ labels exist
-        if (inliers === 0) continue;
+        if (inlierSet.length < 3) continue;
       } else {
         // With only 2 labels, require both to be distinct settlements (places) and near north-up (< 25°)
         if (!(a.isPlace && b.isPlace && distFrom0 <= 25)) continue;
@@ -149,7 +207,8 @@ export function selectBestAutoTransform(matchedLabels) {
 
       if (score > bestScore) {
         bestScore = score;
-        bestTf = { ...tf, matchedPair: [a.text, b.text], verifiedInliers: inliers };
+        const refined = inlierSet.length >= 3 ? computeHelmertLeastSquares(inlierSet) || tf : tf;
+        bestTf = { ...refined, matchedPair: [a.text, b.text], verifiedInliers: inlierSet.length - 2 };
       }
     }
   }
@@ -174,7 +233,7 @@ export function projectClosureThroughTransform(
   { anchorCenter = null, maxDistFromAnchorM = 4000 } = {}
 ) {
   if (!tf) return null;
-  const inMapFrame = (nx, ny) => nx >= 0.04 && nx <= 0.86 && ny >= 0.05 && ny <= 0.88;
+  const inMapFrame = (nx, ny) => nx >= 0.06 && nx <= 0.86 && ny >= 0.11 && ny <= 0.87;
 
   const projectSegList = (list) => {
     const out = [];
