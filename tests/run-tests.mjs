@@ -103,6 +103,7 @@ try {
       const src = fs.readFileSync(path.join(ROOT, f), 'utf8');
       assert.ok(!/generativelanguage\.googleapis\.com/i.test(src), `${f} må ikke kalde Gemini API`);
       assert.ok(!/GEMINI_API_KEY|OPENAI_API_KEY/i.test(src), `${f} må ikke have AI API-nøgler`);
+      assert.ok(!/api\.dataforsyningen\.dk\/(?:vejnavne|adgangsadresser|autocomplete|postnumre)/i.test(src), `${f} må ikke kalde lukkede DAWA-endpoints (401)`);
     }
   });
 } finally {
@@ -152,6 +153,9 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   const p4 = parseDanishClosureText('Spærret fra 19.10.2026', 'Skilteplan_Gislumvej_9600.pdf');
   assert.equal(p4.primaryStreet, 'Gislumvej');
   assert.equal(p4.postcode, '9600');
+  const pYear = parseDanishClosureText('Afmærkningsplan\nOmkørsel -Thylandsvej\nUge 41-42 2026\nRefsvej Byvangen');
+  assert.equal(pYear.postcode, '', 'Årstallet 2026 må aldrig fejlfortolkes som postnummer');
+  assert.equal(pYear.primaryStreet, 'Thylandsvej');
   assert.equal(extractMentionedDistanceMeters('Rute 181, 7752 Snedsted, 19.10.2026'), 0);
 });
 
@@ -233,9 +237,13 @@ await test('detectClosureFeaturesFromImageData finder rød spærringslinje og O4
     const y = Math.round(40 + (t * 100) / 140);
     for (let dy = -2; dy <= 2; dy++) setPx(x, y + dy, 225, 20, 20);
   }
-  // Draw yellow detour line (must NOT appear in redSegments)
-  for (let x = 30; x <= 260; x++) {
-    for (let dy = -2; dy <= 2; dy++) setPx(x, 175 + dy, 245, 215, 20);
+  // Draw yellow detour sign with black border (O41 arrow plaque) near (120, 170)
+  for (let x = 100; x <= 145; x++) {
+    for (let y = 162; y <= 178; y++) {
+      const isBorder = x <= 102 || x >= 143 || y <= 164 || y >= 176;
+      if (isBorder) setPx(x, y, 20, 20, 20);
+      else setPx(x, y, 250, 225, 25);
+    }
   }
   // Draw an O45 barrier cluster (4 compact red/white alternating stripes near (240, 60))
   for (let stripe = 0; stripe < 4; stripe++) {
@@ -252,7 +260,8 @@ await test('detectClosureFeaturesFromImageData finder rød spærringslinje og O4
   assert.ok(res.redSegments.length >= 1, `Forventede mindst 1 rød linje, fik ${res.redSegments.length}`);
   assert.ok(res.redSegments[0].spanPx >= 120, `Forventede længde >= 120 px, fik ${res.redSegments[0].spanPx}`);
   assert.ok(res.o45Candidates.length >= 1, `Forventede mindst 1 O45-stribe-klynge, fik ${res.o45Candidates.length}`);
-  assert.ok(res.yellowPixelRatio > 0.01, 'Skal registrere gul omkørsel separat');
+  assert.ok(res.yellowSigns.length >= 1, `Forventede mindst 1 gult omkørselsskilt, fik ${res.yellowSigns.length}`);
+  assert.ok(res.yellowPixelRatio > 0.005, 'Skal registrere gul omkørsel separat');
 });
 
 await test('matchGrayTemplate genfinder bruger-gemt skabelon på rigtig position', () => {

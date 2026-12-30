@@ -20,7 +20,7 @@
           <div class="brand-icon" aria-hidden="true">🧭</div>
           <div>
             <h1>Vejarbejde &amp; Busruter <span class="brand-pill">Uden AI</span></h1>
-            <p class="subtitle">Skilteplan → PDF/OCR + DAWA + 2-punkts kort-overlay → berørte busruter via Ruteplan</p>
+            <p class="subtitle">Skilteplan → PDF/OCR + OpenStreetMap + 2-punkts kort-overlay → berørte busruter via Ruteplan</p>
           </div>
         </div>
         <div class="topbar-actions">
@@ -138,7 +138,7 @@
 
           <div class="action-row">
             <button id="btn-analyze-classic" class="btn btn-primary btn-full" type="button">
-              🔍 Analysér uden AI (PDF / OCR + DAWA)
+              🔍 Analysér uden AI (PDF / OCR + kortopslag)
             </button>
           </div>
           <div id="ocr-extra-row" class="action-row hidden">
@@ -164,7 +164,7 @@
             <input
               id="dawa-search-input"
               type="text"
-              placeholder="Søg dansk vej, husnummer eller by (DAWA)..."
+              placeholder="Søg dansk vej, husnummer eller by (OpenStreetMap)..."
               autocomplete="off"
             />
             <button id="btn-dawa-search" class="btn btn-secondary" type="button">Søg</button>
@@ -278,7 +278,7 @@
       <div class="modal-card">
         <h3>⚙️ Kortlag &amp; Indstillinger (100 % uden AI)</h3>
         <p class="muted">
-          Appen bruger <strong>ingen AI eller betalte API-nøgler</strong>. OpenStreetMap, DAWA, Overpass, OSRM, PDF.js, Tesseract.js OCR og Ruteplan virker alle gratis direkte i browseren.
+          Appen bruger <strong>ingen AI eller betalte API-nøgler</strong>. OpenStreetMap (Photon, Nominatim, Overpass, OSRM), PDF.js, Tesseract.js OCR og Ruteplan virker alle gratis direkte i browseren.
         </p>
 
         <div class="field-group">
@@ -301,6 +301,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20261230a"></script>
+    <script type="module" src="app.js?v=20261230b"></script>
   </body>
 </html>

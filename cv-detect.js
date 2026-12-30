@@ -26,7 +26,7 @@ export function isClosureRedRgb(r, g, b) {
 
 export function isDetourYellowRgb(r, g, b) {
   const { h, s, v } = rgbToHsv(r, g, b);
-  return h >= 42 && h <= 66 && s >= 0.55 && v >= 0.65;
+  return h >= 42 && h <= 68 && s >= 0.55 && v >= 0.65 && r >= 180 && g >= 165 && b <= 105;
 }
 
 // Douglas-Peucker polyline simplification (pixel space)
@@ -138,6 +138,8 @@ export function detectClosureFeaturesFromImageData(
 
   const redMask = new Uint8Array(gw * gh);
   const whiteMask = new Uint8Array(gw * gh);
+  const yellowMask = new Uint8Array(gw * gh);
+  const darkMask = new Uint8Array(gw * gh);
   let redCount = 0;
   let yellowCount = 0;
 
@@ -159,7 +161,10 @@ export function detectClosureFeaturesFromImageData(
       } else if (r >= 225 && g >= 225 && b >= 225) {
         whiteMask[idx] = 1;
       } else if (isDetourYellowRgb(r, g, b)) {
+        yellowMask[idx] = 1;
         yellowCount++;
+      } else if (r <= 80 && g <= 80 && b <= 80) {
+        darkMask[idx] = 1;
       }
     }
   }
@@ -296,12 +301,70 @@ export function detectClosureFeaturesFromImageData(
     }
   }
 
+  // Detect yellow detour signs / arrows (O41/F14 yellow plaques with dark/black border)
+  const yellowVisited = new Uint8Array(gw * gh);
+  const yellowSigns = [];
+  const minYellowPx = Math.max(12, Math.round(40 / (stride * stride)));
+  for (let gy = by; gy < gh - by; gy++) {
+    for (let gx = bx; gx < gw - bx; gx++) {
+      const startIdx = gy * gw + gx;
+      if (!yellowMask[startIdx] || yellowVisited[startIdx]) continue;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = startIdx;
+      yellowVisited[startIdx] = 1;
+      let count = 0;
+      let minX = gx;
+      let maxX = gx;
+      let minY = gy;
+      let maxY = gy;
+      let darkNeighbors = 0;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % gw;
+        const cy = (cur - cx) / gw;
+        count++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= gh) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= gw) continue;
+            const nIdx = ny * gw + nx;
+            if (darkMask[nIdx]) darkNeighbors++;
+            if (yellowMask[nIdx] && !yellowVisited[nIdx]) {
+              yellowVisited[nIdx] = 1;
+              queue[tail++] = nIdx;
+            }
+          }
+        }
+      }
+
+      const spanPx = Math.hypot(maxX - minX, maxY - minY) * stride;
+      if (count >= minYellowPx && spanPx >= 14 && spanPx <= 145 && darkNeighbors >= 3) {
+        yellowSigns.push({
+          nx: Number(((minX + maxX) / 2 / gw).toFixed(5)),
+          ny: Number(((minY + maxY) / 2 / gh).toFixed(5)),
+          spanPx: Math.round(spanPx),
+          source: 'yellow-detour-sign',
+        });
+      }
+    }
+  }
+
   // Sort red segments by length/importance (longest first)
   redSegments.sort((a, b) => b.spanPx - a.spanPx);
 
   return {
     redSegments: redSegments.slice(0, 12),
     o45Candidates: mergedO45.slice(0, 16),
+    yellowSigns: yellowSigns.slice(0, 16),
     yellowPixelRatio: Number((yellowCount / Math.max(1, gw * gh)).toFixed(4)),
     redPixelCount: redCount * stride * stride,
   };

@@ -1,27 +1,28 @@
-// vejarb-klassisk — 100 % AI-fri frontend (PDF.js + Tesseract.js OCR + DAWA + Overpass + OSRM + 2-punkts Helmert-overlay + Ruteplan)
+// vejarb-klassisk — 100 % AI-fri frontend (PDF.js + Tesseract.js OCR + Photon/Nominatim/Overpass + OSRM + 2-punkts Helmert-overlay + Ruteplan)
 
 import {
   escapeHtml,
   getSafeRawPreviewMime,
   isSafePreviewDataUrl,
   parseDanishClosureText,
-  resolveClosureWithDawa,
-} from './dk-parser.js?v=20261230a';
+  resolveClosureWithOpenGeo,
+  searchDanishAutocomplete,
+} from './dk-parser.js?v=20261230b';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261230a';
+} from './doc-extract.js?v=20261230b';
 import {
   computeHelmertTransform,
   planToLatLon,
   getPlanCornerLatLons,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261230a';
+} from './geo-overlay.js?v=20261230b';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
-} from './cv-detect.js?v=20261230a';
+} from './cv-detect.js?v=20261230b';
 import {
   polyLengthM,
   trimOsrmRouteToPreferredRoad,
@@ -439,9 +440,20 @@ function drawPlanOverlayMarkers() {
       if (!pt) continue;
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.85)';
+      ctx.fillStyle = 'rgba(220, 38, 38, 0.88)';
       ctx.fill();
-      ctx.strokeStyle = '#7c2d12';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    for (const y of cv.yellowSigns || []) {
+      const pt = planNormToStageXY(y.nx, y.ny);
+      if (!pt) continue;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = '#111827';
       ctx.lineWidth = 2;
       ctx.stroke();
     }
@@ -921,9 +933,10 @@ function syncActivePlanToUI() {
     if (cvBadge) {
       const rCount = active.cvResult?.redSegments?.length || 0;
       const oCount = active.cvResult?.o45Candidates?.length || 0;
+      const yCount = active.cvResult?.yellowSigns?.length || 0;
       cvBadge.textContent =
-        rCount || oCount
-          ? `Klassisk detektion: ${rCount} rød(e) linje(r), ${oCount} O45-kandidat(er)`
+        rCount || oCount || yCount
+          ? `Detektion: ${rCount} rød(e) linje(r), ${oCount} O45, ${yCount} gule omkørselsskilte`
           : 'Scroll / træk for at inspicere · 2-punkts overlay lægger planen på kortet';
     }
   }
@@ -1109,7 +1122,7 @@ async function addPlanFiles(fileList) {
   if (state.plans.length > firstNewIdx) {
     state.activePlanIdx = firstNewIdx;
     syncActivePlanToUI();
-    setStatus(`Indlæste ${state.plans.length} kort. Klik "Analysér uden AI" for automatisk PDF/OCR + DAWA-opslag.`);
+    setStatus(`Indlæste ${state.plans.length} kort. Klik "Analysér uden AI" for automatisk PDF/OCR + kortopslag.`);
   }
 }
 
@@ -1150,14 +1163,21 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
       active.cvResult = {
         redSegments: vectorReds.length ? [...vectorReds, ...pixelCv.redSegments].slice(0, 12) : pixelCv.redSegments,
         o45Candidates: pixelCv.o45Candidates,
+        yellowSigns: pixelCv.yellowSigns || [],
         vectorRedCount: vectorReds.length,
         pixelRedCount: pixelCv.redSegments.length,
       };
       syncActivePlanToUI();
       drawPlanOverlayMarkers();
 
-      // Step B: Decide if local Danish OCR (Tesseract.js) should run
-      if ((forceOcr || (!extraText && pdfChars < 30)) && active.canvas) {
+      // Step B: Smart local Danish OCR — also run when PDF text only has a short header
+      // without postcode/city or < 2 street names (so raster map labels like city & cross streets are read!)
+      const prelimParsed = parseDanishClosureText([extraText, active.textInfo?.titleBlockText, pdfText].filter(Boolean).join('\n'), active.fileName || '');
+      const needsMapOcr =
+        !extraText &&
+        (pdfChars < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2));
+
+      if ((forceOcr || needsMapOcr) && active.canvas) {
         try {
           ocrMeta = await runDanishOcrOnCanvas(active.canvas, {
             onProgress: (m) => setStatus(m),
@@ -1178,8 +1198,8 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
     const parsed = parseDanishClosureText(combinedText, active?.fileName || '');
     state.lastParsed = parsed;
 
-    // Step D: DAWA + Overpass resolution
-    const resolved = await resolveClosureWithDawa(parsed, {
+    // Step D: OpenStreetMap (Photon + Nominatim + Overpass) resolution with multi-street triangulation
+    const resolved = await resolveClosureWithOpenGeo(parsed, {
       onProgress: (m) => setStatus(m),
     });
     state.lastResolved = resolved;
@@ -1239,7 +1259,7 @@ function renderAnalysisBox(parsed, resolved, active, ocrMeta) {
 
   const cv = active?.cvResult;
   const cvLine = cv
-    ? `<p><strong>Klassisk billed-/vektordetektion:</strong> ${cv.vectorRedCount} røde PDF-vektorer, ${cv.pixelRedCount} HSV-røde linjer, ${cv.o45Candidates.length} O45-stribe-klynger</p>`
+    ? `<p><strong>Klassisk billed-/vektordetektion:</strong> ${cv.vectorRedCount} røde PDF-vektorer, ${cv.pixelRedCount} HSV-røde linjer, ${cv.o45Candidates.length} O45-klynger, ${(cv.yellowSigns || []).length} gule omkørselsskilte</p>`
     : '';
   const ocrLine = ocrMeta
     ? `<p><strong>Lokal dansk OCR (Tesseract):</strong> sikkerhed ${ocrMeta.confidence} %${ocrMeta.rotationDeg ? ` (roteret ${ocrMeta.rotationDeg}°)` : ''}</p>`
@@ -1276,7 +1296,7 @@ function renderAnalysisBox(parsed, resolved, active, ocrMeta) {
   box.classList.remove('hidden');
 }
 
-// --- DAWA Live Search Box ---
+// --- OpenStreetMap (Photon + Nominatim) Live Search Box ---
 let dawaSearchTimer = null;
 async function runDawaSearchAutocomplete(query) {
   const q = String(query || '').trim();
@@ -1288,44 +1308,26 @@ async function runDawaSearchAutocomplete(query) {
     return;
   }
   try {
-    const url = `https://api.dataforsyningen.dk/autocomplete?q=${encodeURIComponent(q)}&fuzzy=&per_side=7`;
-    const resp = await fetch(url);
-    if (!resp.ok) return;
-    const items = await resp.json();
-    if (!Array.isArray(items) || !items.length) {
+    const items = await searchDanishAutocomplete(q, 7);
+    if (!items.length) {
       box.classList.add('hidden');
       return;
     }
     box.innerHTML = items
       .map(
         (it, idx) =>
-          `<button type="button" class="suggestion-item" data-dawa-idx="${idx}">${escapeHtml(it.tekst || it.forslagstekst || '')}</button>`
+          `<button type="button" class="suggestion-item" data-dawa-idx="${idx}">${escapeHtml(it.label)}</button>`
       )
       .join('');
     box.classList.remove('hidden');
     box.querySelectorAll('[data-dawa-idx]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', () => {
         const it = items[Number(btn.getAttribute('data-dawa-idx'))];
         box.classList.add('hidden');
         const input = $('dawa-search-input');
-        if (input) input.value = it.tekst || '';
-        const d = it.data || {};
-        if (Number.isFinite(Number(d.y)) && Number.isFinite(Number(d.x))) {
-          setCenter(Number(d.y), Number(d.x), 16);
-          setStatus(`Centreret på ${it.tekst} (DAWA).`);
-          return;
-        }
-        if (d.href) {
-          try {
-            const r2 = await fetch(d.href);
-            const full = await r2.json();
-            const pt = full?.visueltcenter || full?.adgangspunkt?.koordinater;
-            if (Array.isArray(pt) && pt.length >= 2) {
-              setCenter(Number(pt[1]), Number(pt[0]), 15);
-              setStatus(`Centreret på ${it.tekst} (DAWA).`);
-            }
-          } catch {}
-        }
+        if (input) input.value = it.label || '';
+        setCenter(it.lat, it.lon, 16);
+        setStatus(`Centreret på ${it.label}.`);
       });
     });
   } catch {}

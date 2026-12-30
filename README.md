@@ -7,9 +7,9 @@ Browser-baseret værktøj til at vurdere hvilke busruter (inkl. skolebusser) der
 1. **PDF-tekstlag, GeoPDF & dansk OCR (`doc-extract.js`)**:
    - Læser tekstlag med `(x, y)`-positioner (titelblok + vejnavne) og evt. indlejret GeoPDF-georeferering via `pdf.js`.
    - Automatisk lokal dansk OCR-fallback (`Tesseract.js` i WebAssembly) på scannede PDF'er og billeder.
-2. **Dansk regelparser + DAWA + Overpass (`dk-parser.js`)**:
+2. **Dansk regelparser + OpenStreetMap (`Photon` / `Nominatim` / `Overpass`) (`dk-parser.js`)**:
    - Udtrækker postnummer, by, vejnavne, husnummerintervaller (`mellem nr. 10 og 24`), tværveje (`mellem A og B`), kryds og afstande — og filtrerer entreprenør-/rådgiverstøj fra.
-   - Validerer vejnavne og slår husnumre direkte op i Danmarks officielle **DAWA API** (`api.dataforsyningen.dk`) med `fuzzy`-matching mod OCR-fejl, samt finder eksakte vejkryds via Overpass.
+   - Slår vejnavne, husnumre og kryds op uden API-nøgle via **Photon**, **Nominatim** og **Overpass** — inkl. multi-vej triangulering, der vælger den rigtige by ud fra sidevejene på kortet, selv når postnummeret mangler.
 3. **Klassisk PDF-vektor- & billeddetektion (`cv-detect.js`)**:
    - Udtrækker røde spærringslinjer og farvede arbejdsområder både direkte fra PDF'ens vektorstier (`pdf.js getOperatorList`) og via klassisk HSV-farvesegmentering + O45-rød/hvid-stribedetektion i Canvas.
    - Lokalt skabelonbibliotek (gem egne O45-udsnit til deterministisk template matching).
@@ -31,4 +31,4 @@ npm start
 npm test
 ```
 
-Kan også udgives direkte på **GitHub Pages** uden backend — al PDF-læsning, OCR, billedanalyse, DAWA-, Overpass-, OSRM- og Ruteplan-kald kører direkte i browseren.
+Kan også udgives direkte på **GitHub Pages** uden backend — al PDF-læsning, OCR, billedanalyse, Photon-, Nominatim-, Overpass-, OSRM- og Ruteplan-kald kører direkte i browseren.

@@ -1,6 +1,8 @@
-// Dansk regelbaseret tekst-, adresse- og strækningsparser + DAWA / Overpass-opslag (100 % uden AI)
+// Dansk regelbaseret tekst-, adresse- og strækningsparser + åben geokodning (Photon + Nominatim + Overpass, 100 % uden AI eller token)
 
-const DAWA_BASE = 'https://api.dataforsyningen.dk';
+const PHOTON_BASE = 'https://photon.komoot.io/api/';
+const NOMINATIM_BASE = 'https://nominatim.openstreetmap.org/search';
+const DK_BBOX = '7.8,54.4,15.5,58.0';
 
 export function escapeHtml(value) {
   return String(value ?? '')
@@ -73,7 +75,7 @@ export function utm32ToLatLon(easting, northing) {
         ((5 + 3 * T1 + 10 * C1 - 4 * C1 * C1 - 9 * ePrime2) * Math.pow(D, 4)) / 24 +
         ((61 + 90 * T1 + 298 * C1 + 45 * T1 * T1 - 252 * ePrime2 - 3 * C1 * C1) * Math.pow(D, 6)) / 720);
 
-  const lon0Rad = (9 * Math.PI) / 180; // UTM Zone 32 central meridian = 9°E
+  const lon0Rad = (9 * Math.PI) / 180;
   const lonRad =
     lon0Rad +
     (D -
@@ -89,7 +91,6 @@ export function utm32ToLatLon(easting, northing) {
 
 export function extractCoordsFromText(text) {
   const s = String(text || '');
-  // 1. WGS84 decimal degrees in Denmark (54.5..57.9 N, 7.9..15.4 E)
   const wgs = s.match(/(5[4-7][.,]\d{3,7})\s*[,;/\s]+\s*(?:[ØE]\s*)?(1?[0-5][.,]\d{3,7}|[89][.,]\d{3,7})/i);
   if (wgs) {
     const lat = parseFloat(wgs[1].replace(',', '.'));
@@ -98,7 +99,6 @@ export function extractCoordsFromText(text) {
       return { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)), source: 'WGS84' };
     }
   }
-  // 2. Danish UTM32N coordinates (E: 440000..900000, N: 6040000..6410000)
   const utm = s.match(
     /(?:E|X|Øst(?:ing)?)[\s:=]*([4-9]\d{5}(?:[.,]\d+)?)\s*[,;/\s]+(?:N|Y|Nord(?:ing)?)[\s:=]*(6[0-4]\d{5}(?:[.,]\d+)?)/i
   );
@@ -133,7 +133,7 @@ export function extractMentionedDistanceMeters(text) {
 }
 
 const ROAD_SUFFIXES =
-  '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade)';
+  '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|vangen|vang|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade|gr[øo]ningen)';
 
 const STREET_WORD_RE = new RegExp(
   `\\b((?:(?:Gl\\.|Gammel|Ny|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.)\\s+)?[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}${ROAD_SUFFIXES})\\b`,
@@ -190,7 +190,6 @@ function stripContractorLines(text) {
     if (contractorRe.test(line)) continue;
     kept.push(line);
   }
-  // If filtering removed almost everything, keep original text
   const joined = kept.join('\n').trim();
   return joined.length >= 12 ? joined : String(text || '');
 }
@@ -199,17 +198,18 @@ function extractPostcodesWithCities(text) {
   const out = [];
   const seen = new Set();
   const s = String(text || '');
-  // Match Danish postcode 1000..9990 optionally followed by a Danish city name
-  const re = /(?:^|[^\d.,:-])([1-9]\d{3})(?!\d)(?:\s+([A-ZÆØÅ][a-zæøåéüö\-]+(?:\s+[A-ZÆØÅ][a-zæøåéüö\-]+)?))?(?![.,]\d)/g;
+  // Match Danish postcode 1000..9990 optionally followed on the SAME LINE by a Danish city name
+  const re = /(?:^|[^\d.,:-])([1-9]\d{3})(?!\d)(?:[ \t]+([A-ZÆØÅ][a-zæøåéüö\-]+(?:[ \t]+[A-ZÆØÅ][a-zæøåéüö\-]+)?))?(?![.,]\d)/g;
   let m;
   while ((m = re.exec(s)) !== null) {
     const code = Number(m[1]);
-    // Skip obvious years (1990..2099) unless explicitly paired with a Danish city word
-    const cityRaw = (m[2] || '').trim();
-    const stopCity = /^(?:og|eller|til|fra|ved|i|på|med|for|af|den|det|kl|ca|kr|m|km|del|etape|rev|bilag)$/i;
-    const city = cityRaw && !stopCity.test(cityRaw.split(/\s+/)[0]) ? cityRaw : '';
-    if (code >= 1980 && code <= 2099 && !city) continue;
+    // 1975..1999 and 2001..2099 are never valid Danish postcodes (only 2000 Frederiksberg exists in 20xx) — always years!
+    if ((code >= 1975 && code <= 1999) || (code >= 2001 && code <= 2099)) continue;
     if (code < 1000 || code > 9990) continue;
+    const cityRaw = (m[2] || '').trim();
+    const stopCity = /^(?:og|eller|til|fra|ved|i|på|med|for|af|den|det|kl|ca|kr|m|km|del|etape|rev|bilag|uge)$/i;
+    const city = cityRaw && !stopCity.test(cityRaw.split(/\s+/)[0]) ? cityRaw : '';
+    if (code === 2000 && !/frederiksberg/i.test(city)) continue;
     const key = String(code);
     if (!seen.has(key)) {
       seen.add(key);
@@ -230,7 +230,6 @@ function extractFileNameHints(fileName) {
     .replace(/\s+/g, ' ')
     .trim();
   if (!base) return { streets: [], postcodes: [] };
-  // Restore simple Danish ASCII substitutions in filenames (ae/oe/aa only as fallback candidate)
   const streets = [];
   const postcodes = extractPostcodesWithCities(base);
   for (const m of base.matchAll(STREET_WORD_RE)) {
@@ -248,16 +247,13 @@ export function parseDanishClosureText(rawText, fileName = '') {
   const coords = extractCoordsFromText(original);
   const distanceMeters = extractMentionedDistanceMeters(original);
 
-  // Postcodes: prefer filtered text, then filename hints, then unfiltered text
   let postcodes = extractPostcodesWithCities(filtered);
   if (!postcodes.length && fnHints.postcodes.length) postcodes = fnHints.postcodes;
   if (!postcodes.length) postcodes = extractPostcodesWithCities(original);
 
-  // Municipality
   const muniMatch = original.match(/\b([A-ZÆØÅ][a-zæøå\-]+(?:\s+[A-ZÆØÅ][a-zæøå\-]+)?)\s+Kommune\b/i);
   const municipality = muniMatch ? `${muniMatch[1]} Kommune` : '';
 
-  // Detour mentions (separate from closed streets!)
   const detourStreets = [];
   const detourRe = /(?:omkørsel|omkørselsrute|omkøres|omlægges)\s+(?:via|ad|over|gennem)\s+([^\n.;]+)/gi;
   for (const dm of filtered.matchAll(detourRe)) {
@@ -268,8 +264,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
   }
   const detourSet = new Set(detourStreets.map((s) => s.toLowerCase()));
 
-  // House number intervals:
-  // "Bredgade mellem nr. 10 og 24", "Bredgade nr. 10-24", "Bredgade 10 til 24", "ud for Bredgade 14"
   let houseNumberRange = null;
   const rangePatterns = [
     new RegExp(
@@ -311,8 +305,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
     }
   }
 
-  // Between two cross streets:
-  // "Gislumvej (er spærret ...) mellem Svoldrupvej og Herredsvej" / "fra Svoldrupvej til Herredsvej"
   let betweenStreets = null;
   const betweenRe = new RegExp(
     `(?:mellem|fra)\\s+(?:krydset\\s+(?:ved\\s+)?)?(?:ved\\s+)?(${STREET_WORD_RE.source})\\s+(?:og|til)\\s+(?:krydset\\s+(?:ved\\s+)?)?(?:ved\\s+)?(${STREET_WORD_RE.source})`,
@@ -322,7 +314,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
   if (mb && !isLikelyNoiseStreet(mb[1]) && !isLikelyNoiseStreet(mb[3])) {
     const fromStreet = normalizeStreetToken(mb[1]);
     const toStreet = normalizeStreetToken(mb[3]);
-    // Try to find the main street right before the "mellem/fra" clause
     const beforeClause = filtered.slice(0, mb.index);
     const beforeStreets = [...beforeClause.matchAll(STREET_WORD_RE)]
       .map((x) => normalizeStreetToken(x[1]))
@@ -331,7 +322,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
     betweenStreets = { mainStreet, fromStreet, toStreet };
   }
 
-  // Explicit intersections: "krydset X / Y", "X & Y", "X / Y"
   const junctions = [];
   const juncRe = new RegExp(
     `(${STREET_WORD_RE.source})\\s*(?:\\/|&|\\bog\\b|-)\\s*(${STREET_WORD_RE.source})`,
@@ -342,7 +332,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
     const b = normalizeStreetToken(jm[3]);
     if (isLikelyNoiseStreet(a) || isLikelyNoiseStreet(b)) continue;
     if (a.toLowerCase() === b.toLowerCase()) continue;
-    // Skip if this exact pair is already the from/to pair of betweenStreets
     if (
       betweenStreets &&
       ((betweenStreets.fromStreet.toLowerCase() === a.toLowerCase() && betweenStreets.toStreet.toLowerCase() === b.toLowerCase()) ||
@@ -353,7 +342,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
     junctions.push([a, b]);
   }
 
-  // Gather ranked street candidates (excluding pure detour streets unless nothing else exists)
   const counts = new Map();
   const addStreet = (name, weight = 1) => {
     const norm = normalizeStreetToken(name);
@@ -369,8 +357,7 @@ export function parseDanishClosureText(rawText, fileName = '') {
   if (betweenStreets?.mainStreet) addStreet(betweenStreets.mainStreet, 8);
   for (const s of fnHints.streets) addStreet(s, 5);
 
-  // Boost explicitly labelled streets in title blocks ("Spærret vej: ...", "Adresse: ...", "Vej: ...")
-  const labelRe = /(?:spærret\s+vej|adresse|vejnavn|vej|strækning|sted|projekt)\s*:\s*([^\n]+)/gi;
+  const labelRe = /(?:spærret\s+vej|adresse|vejnavn|vej|strækning|sted|projekt|omkørsel\s*[-–:])\s*([^\n]+)/gi;
   for (const lm of filtered.matchAll(labelRe)) {
     for (const sm of lm[1].matchAll(STREET_WORD_RE)) {
       addStreet(sm[1], 5);
@@ -388,7 +375,6 @@ export function parseDanishClosureText(rawText, fileName = '') {
     .sort((a, b) => b.score - a.score)
     .map((x) => x.name);
 
-  // Extract date strings for display
   const dates = [...new Set((original.match(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/g) || []).slice(0, 6))];
 
   const primaryStreet =
@@ -415,16 +401,17 @@ export function parseDanishClosureText(rawText, fileName = '') {
     coords,
     dates,
     fileNameHints: fnHints,
+    rawText: original,
   };
 }
 
-// --- DAWA API (Danmarks Adressers Web API — gratis, CORS-åben, nul API-nøgle) ---
+// --- Open, free, token-free geocoding: Photon (Komoot/OSM) + Nominatim (OSM) ---
 
-async function fetchJsonSafe(url, timeoutMs = 8000) {
+async function fetchJsonSafe(url, timeoutMs = 8500, headers = null) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, { signal: ctrl.signal });
+    const resp = await fetch(url, { signal: ctrl.signal, headers: headers || undefined });
     if (!resp.ok) return null;
     return await resp.json();
   } catch {
@@ -433,107 +420,6 @@ async function fetchJsonSafe(url, timeoutMs = 8000) {
     clearTimeout(timer);
   }
 }
-
-export async function dawaLookupPostnr(postcode) {
-  const pc = String(postcode || '').trim();
-  if (!/^[1-9]\d{3}$/.test(pc)) return null;
-  const data = await fetchJsonSafe(`${DAWA_BASE}/postnumre/${encodeURIComponent(pc)}`);
-  if (!data?.nr) return null;
-  const center = Array.isArray(data.visueltcenter) ? data.visueltcenter : null;
-  return {
-    postcode: data.nr,
-    city: data.navn || '',
-    kommuner: Array.isArray(data.kommuner) ? data.kommuner.map((k) => ({ kode: k.kode, navn: k.navn })) : [],
-    lat: center ? Number(center[1]) : null,
-    lon: center ? Number(center[0]) : null,
-  };
-}
-
-export async function dawaValidateStreet(streetName, { postcode = '', kommunekode = '' } = {}) {
-  const q = normalizeStreetToken(streetName);
-  if (!q) return null;
-  const buildUrl = (useFilter, fuzzy) => {
-    const p = new URLSearchParams({ q, per_side: '8' });
-    if (fuzzy) p.set('fuzzy', '');
-    if (useFilter && postcode) p.set('postnr', postcode);
-    if (useFilter && kommunekode) p.set('kommunekode', kommunekode);
-    return `${DAWA_BASE}/vejnavne?${p.toString()}`;
-  };
-  let items = (await fetchJsonSafe(buildUrl(true, false))) || [];
-  if (!items.length) items = (await fetchJsonSafe(buildUrl(true, true))) || [];
-  if (!items.length && (postcode || kommunekode)) {
-    items = (await fetchJsonSafe(buildUrl(false, false))) || [];
-  }
-  if (!Array.isArray(items) || !items.length) return null;
-  // Prefer exact case-insensitive match
-  const exact = items.find((i) => String(i.navn || '').toLowerCase() === q.toLowerCase());
-  const best = exact || items[0];
-  return {
-    navn: best.navn,
-    postnumre: Array.isArray(best.postnumre) ? best.postnumre.map((p) => p.nr) : [],
-    kommuner: Array.isArray(best.kommuner) ? best.kommuner.map((k) => k.kode) : [],
-  };
-}
-
-export async function dawaLookupHouseAddress(streetName, houseNo, { postcode = '' } = {}) {
-  const st = normalizeStreetToken(streetName);
-  const nr = String(houseNo || '').trim().toUpperCase();
-  if (!st || !nr) return null;
-  const params = new URLSearchParams({ vejnavn: st, husnr: nr, struktur: 'mini', per_side: '5' });
-  if (postcode) params.set('postnr', postcode);
-  let items = await fetchJsonSafe(`${DAWA_BASE}/adgangsadresser?${params.toString()}`);
-  if (!Array.isArray(items) || !items.length) {
-    // Fallback to fuzzy q search
-    const qp = new URLSearchParams({ q: `${st} ${nr}${postcode ? ' ' + postcode : ''}`, fuzzy: '', struktur: 'mini', per_side: '5' });
-    items = await fetchJsonSafe(`${DAWA_BASE}/adgangsadresser?${qp.toString()}`);
-  }
-  if (!Array.isArray(items) || !items.length) return null;
-  const hit = items.find((it) => Number.isFinite(Number(it.y)) && Number.isFinite(Number(it.x)));
-  if (!hit) return null;
-  return {
-    lat: Number(Number(hit.y).toFixed(6)),
-    lon: Number(Number(hit.x).toFixed(6)),
-    label: hit.betegnelse || `${hit.vejnavn || st} ${hit.husnr || nr}, ${hit.postnr || postcode} ${hit.postnrnavn || ''}`.trim(),
-    postcode: hit.postnr || postcode,
-    city: hit.postnrnavn || '',
-  };
-}
-
-export async function dawaLookupStreetCenter(streetName, { postcode = '' } = {}) {
-  const st = normalizeStreetToken(streetName);
-  if (!st) return null;
-  // Query access addresses on the street (gives reliable geographic points along the street)
-  const params = new URLSearchParams({ vejnavn: st, struktur: 'mini', per_side: '40' });
-  if (postcode) params.set('postnr', postcode);
-  let items = await fetchJsonSafe(`${DAWA_BASE}/adgangsadresser?${params.toString()}`);
-  if ((!Array.isArray(items) || !items.length) && postcode) {
-    params.delete('postnr');
-    items = await fetchJsonSafe(`${DAWA_BASE}/adgangsadresser?${params.toString()}`);
-  }
-  if (!Array.isArray(items) || !items.length) return null;
-  const pts = items
-    .map((it) => ({
-      lat: Number(it.y),
-      lon: Number(it.x),
-      postcode: it.postnr || '',
-      city: it.postnrnavn || '',
-      navn: it.vejnavn || st,
-    }))
-    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
-  if (!pts.length) return null;
-  const avgLat = pts.reduce((a, p) => a + p.lat, 0) / pts.length;
-  const avgLon = pts.reduce((a, p) => a + p.lon, 0) / pts.length;
-  return {
-    lat: Number(avgLat.toFixed(6)),
-    lon: Number(avgLon.toFixed(6)),
-    navn: pts[0].navn,
-    postcode: pts[0].postcode,
-    city: pts[0].city,
-    sampleCount: pts.length,
-  };
-}
-
-// --- Overpass API: Exact street-to-street intersection lookup ---
 
 function distMetersSimple(a, b) {
   const R = 6371000;
@@ -544,6 +430,172 @@ function distMetersSimple(a, b) {
   const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
   return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
+
+function normalizePhotonFeature(feat) {
+  const coords = feat?.geometry?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const lon = Number(coords[0]);
+  const lat = Number(coords[1]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (lat < 54.4 || lat > 58.0 || lon < 7.8 || lon > 15.5) return null;
+  const p = feat.properties || {};
+  if (p.countrycode && String(p.countrycode).toUpperCase() !== 'DK') return null;
+  const name = p.name || p.street || '';
+  const houseNo = p.housenumber || '';
+  const postcode = String(p.postcode || '').trim();
+  const city = p.city || p.town || p.village || p.locality || p.county || '';
+  const labelParts = [
+    [p.street || name, houseNo].filter(Boolean).join(' ').trim(),
+    [postcode, city].filter(Boolean).join(' ').trim(),
+  ].filter(Boolean);
+  return {
+    lat: Number(lat.toFixed(6)),
+    lon: Number(lon.toFixed(6)),
+    name: p.street || name,
+    houseNo,
+    postcode,
+    city,
+    locality: p.locality || '',
+    type: p.type || '',
+    label: labelParts.join(', ') || name,
+  };
+}
+
+export async function photonSearchDk(query, limit = 8) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const url = `${PHOTON_BASE}?q=${encodeURIComponent(q)}&limit=${limit}&bbox=${DK_BBOX}`;
+  const data = await fetchJsonSafe(url);
+  if (!Array.isArray(data?.features)) return [];
+  return data.features.map(normalizePhotonFeature).filter(Boolean);
+}
+
+export async function nominatimSearchDk(query, limit = 5) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const params = new URLSearchParams({
+    format: 'jsonv2',
+    countrycodes: 'dk',
+    addressdetails: '1',
+    limit: String(limit),
+    q,
+  });
+  const data = await fetchJsonSafe(`${NOMINATIM_BASE}?${params.toString()}`);
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((it) => {
+      const lat = Number(it.lat);
+      const lon = Number(it.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      const addr = it.address || {};
+      const postcode = String(addr.postcode || '').trim();
+      const city = addr.city || addr.town || addr.village || addr.municipality || '';
+      const name = addr.road || it.name || String(it.display_name || '').split(',')[0].trim();
+      return {
+        lat: Number(lat.toFixed(6)),
+        lon: Number(lon.toFixed(6)),
+        name,
+        houseNo: addr.house_number || '',
+        postcode,
+        city,
+        locality: addr.suburb || addr.hamlet || '',
+        type: it.type || '',
+        label: it.display_name || [name, postcode, city].filter(Boolean).join(', '),
+      };
+    })
+    .filter(Boolean);
+}
+
+// Fast live autocomplete for search box (Photon first, Nominatim fallback — 0 tokens, 0 401s)
+export async function searchDanishAutocomplete(query, limit = 7) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return [];
+  let hits = await photonSearchDk(q, limit);
+  if (!hits.length) hits = await nominatimSearchDk(q, limit);
+  // Deduplicate by label
+  const seen = new Set();
+  return hits.filter((h) => {
+    const k = `${h.label}|${h.lat.toFixed(3)}|${h.lon.toFixed(3)}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+function filterByPostcode(hits, postcode) {
+  const pc = String(postcode || '').trim();
+  if (!pc || !hits.length) return hits;
+  const exact = hits.filter((h) => h.postcode === pc);
+  if (exact.length) return exact;
+  // Reject hits from a completely different postal region (different first digit)
+  const sameRegion = hits.filter((h) => !h.postcode || h.postcode[0] === pc[0]);
+  return sameRegion.length ? sameRegion : hits;
+}
+
+export async function lookupHouseAddress(streetName, houseNo, { postcode = '', city = '' } = {}) {
+  const st = normalizeStreetToken(streetName);
+  const nr = String(houseNo || '').trim().toUpperCase();
+  if (!st || !nr) return null;
+  const q = [st, nr, postcode, city].filter(Boolean).join(' ');
+  let hits = filterByPostcode(await photonSearchDk(q, 6), postcode);
+  let best = hits.find((h) => h.houseNo.toUpperCase() === nr) || hits[0];
+  if (!best || best.houseNo.toUpperCase() !== nr) {
+    const nomHits = filterByPostcode(await nominatimSearchDk(q, 5), postcode);
+    const nomBest = nomHits.find((h) => h.houseNo.toUpperCase() === nr) || nomHits[0];
+    if (nomBest) best = nomBest;
+  }
+  return best || null;
+}
+
+// Multi-street geographic triangulation: when postcode is missing, pick the street match that is
+// surrounded by the most other street names / city words detected on the same plan!
+export async function lookupStreetDisambiguated(primaryStreet, otherStreets = [], { postcode = '', city = '', rawText = '' } = {}) {
+  const st = normalizeStreetToken(primaryStreet);
+  if (!st) return null;
+  const q = [st, postcode, city].filter(Boolean).join(' ');
+  let candidates = filterByPostcode(await photonSearchDk(q, 10), postcode);
+  if (!candidates.length) candidates = filterByPostcode(await nominatimSearchDk(q, 8), postcode);
+  if (!candidates.length) return null;
+
+  // Prefer exact/near street name matches
+  const stLow = st.toLowerCase();
+  const exactName = candidates.filter((c) => String(c.name || '').toLowerCase() === stLow);
+  const pool = exactName.length ? exactName : candidates;
+  if (pool.length === 1) return pool[0];
+
+  const textLow = String(rawText || '').toLowerCase();
+  // Fetch positions of up to 4 neighboring street names found on the plan (e.g. via OCR)
+  const neighbors = (otherStreets || [])
+    .filter((s) => s && s.toLowerCase() !== stLow)
+    .slice(0, 4);
+  const neighborHits = (
+    await Promise.all(neighbors.map((ns) => photonSearchDk(postcode ? `${ns} ${postcode}` : ns, 6)))
+  ).flat();
+
+  let best = pool[0];
+  let bestScore = -1;
+  for (const cand of pool) {
+    let score = 0;
+    if (postcode && cand.postcode === postcode) score += 10;
+    if (cand.city && cand.city.length >= 3 && textLow.includes(cand.city.toLowerCase())) score += 6;
+    if (cand.locality && cand.locality.length >= 3 && textLow.includes(cand.locality.toLowerCase())) score += 4;
+    // Count distinct neighbor street names within 2.5 km of this candidate!
+    const matchedNeighbors = new Set();
+    for (const nh of neighborHits) {
+      if (distMetersSimple(cand, nh) <= 2500) {
+        matchedNeighbors.add(String(nh.name || '').toLowerCase());
+      }
+    }
+    score += matchedNeighbors.size * 5;
+    if (score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+// --- Overpass API: Exact street-to-street intersection lookup ---
 
 function escapeOverpassRegex(s) {
   return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -590,7 +642,6 @@ out body geom;`;
   const waysB = ways.filter((w) => String(w.tags?.name || '').toLowerCase() === b.toLowerCase());
   if (!waysA.length || !waysB.length) return null;
 
-  // 1. Look for shared OSM node ID first
   const nodesA = new Map();
   for (const w of waysA) {
     (w.nodes || []).forEach((nid, i) => {
@@ -613,7 +664,6 @@ out body geom;`;
     return { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)), label: `${a} & ${b}` };
   }
 
-  // 2. Fallback: closest pair of nodes within 40 m (e.g. separated by roundabout or dual carriageway)
   let bestPair = null;
   let bestD = Infinity;
   for (const wa of waysA) {
@@ -635,65 +685,42 @@ out body geom;`;
   return null;
 }
 
-// --- Full deterministic location resolution pipeline (zero AI) ---
+// --- Full deterministic location resolution pipeline (zero AI, zero paid keys, zero 401 DAWA) ---
 
-export async function resolveClosureWithDawa(parsed, { onProgress } = {}) {
+export async function resolveClosureWithOpenGeo(parsed, { onProgress } = {}) {
   const report = (msg) => {
     if (typeof onProgress === 'function') onProgress(msg);
   };
 
   let postcode = parsed.postcode || '';
   let city = parsed.city || '';
-  let kommunekode = '';
-  let postInfo = null;
-
-  if (postcode) {
-    report(`Validerer postnummer ${postcode} i DAWA...`);
-    postInfo = await dawaLookupPostnr(postcode);
-    if (postInfo) {
-      city = postInfo.city || city;
-      kommunekode = postInfo.kommuner?.[0]?.kode || '';
-    }
-  }
-
-  // Validate primary street via DAWA (corrects minor OCR typos!)
-  let validatedPrimary = parsed.primaryStreet || '';
-  if (validatedPrimary) {
-    report(`Validerer vejnavn "${validatedPrimary}" i DAWA...`);
-    const v = await dawaValidateStreet(validatedPrimary, { postcode, kommunekode });
-    if (v?.navn) {
-      validatedPrimary = v.navn;
-      if (!postcode && v.postnumre?.length === 1) {
-        postcode = v.postnumre[0];
-        postInfo = await dawaLookupPostnr(postcode);
-        city = postInfo?.city || city;
-      }
-    }
-  }
+  const primaryStreet = parsed.primaryStreet || '';
+  const rawText = parsed.rawText || '';
 
   const result = {
     method: '',
     confidence: 'low',
     postcode,
     city,
-    primaryStreet: validatedPrimary,
+    primaryStreet,
     center: null,
     endpoints: [],
     labels: [],
     notes: [],
   };
 
-  // Strategy 1: House number interval (e.g. "Bredgade mellem nr. 10 og 24")
+  // Strategy 1: House number interval (e.g. "Bredgade mellem nr. 10 og 24, 9610 Nørager")
   if (parsed.houseNumberRange) {
-    const st = validatedPrimary || parsed.houseNumberRange.street;
-    report(`Slår husnumre ${st} nr. ${parsed.houseNumberRange.from} og ${parsed.houseNumberRange.to} op i DAWA...`);
+    const st = primaryStreet || parsed.houseNumberRange.street;
+    report(`Slår husnumre ${st} nr. ${parsed.houseNumberRange.from} og ${parsed.houseNumberRange.to} op i OpenStreetMap...`);
     const [pA, pB] = await Promise.all([
-      dawaLookupHouseAddress(st, parsed.houseNumberRange.from, { postcode }),
-      dawaLookupHouseAddress(st, parsed.houseNumberRange.to, { postcode }),
+      lookupHouseAddress(st, parsed.houseNumberRange.from, { postcode, city }),
+      lookupHouseAddress(st, parsed.houseNumberRange.to, { postcode, city }),
     ]);
     if (pA && pB) {
-      result.method = 'DAWA husnummer-interval';
+      result.method = 'OpenStreetMap husnummer-interval';
       result.confidence = 'high';
+      result.primaryStreet = pA.name || st;
       result.postcode = pA.postcode || postcode;
       result.city = pA.city || city;
       result.endpoints = [
@@ -707,29 +734,25 @@ export async function resolveClosureWithDawa(parsed, { onProgress } = {}) {
   }
 
   // Strategy 2: Between two cross streets (e.g. "Gislumvej mellem Svoldrupvej og Herredsvej")
-  if (parsed.betweenStreets && (validatedPrimary || parsed.betweenStreets.mainStreet)) {
-    const mainSt = validatedPrimary || parsed.betweenStreets.mainStreet;
-    report(`Slår "${mainSt}" og tværvejene op i DAWA og OpenStreetMap...`);
-    const [vFrom, vTo, streetCenter] = await Promise.all([
-      dawaValidateStreet(parsed.betweenStreets.fromStreet, { postcode, kommunekode }),
-      dawaValidateStreet(parsed.betweenStreets.toStreet, { postcode, kommunekode }),
-      dawaLookupStreetCenter(mainSt, { postcode }),
-    ]);
-    const fromName = vFrom?.navn || parsed.betweenStreets.fromStreet;
-    const toName = vTo?.navn || parsed.betweenStreets.toStreet;
-    const anchorLat = streetCenter?.lat ?? postInfo?.lat;
-    const anchorLon = streetCenter?.lon ?? postInfo?.lon;
-
-    if (Number.isFinite(anchorLat) && Number.isFinite(anchorLon)) {
+  if (parsed.betweenStreets && (primaryStreet || parsed.betweenStreets.mainStreet)) {
+    const mainSt = primaryStreet || parsed.betweenStreets.mainStreet;
+    report(`Slår "${mainSt}" og tværvejene op i OpenStreetMap...`);
+    const anchor = await lookupStreetDisambiguated(
+      mainSt,
+      [parsed.betweenStreets.fromStreet, parsed.betweenStreets.toStreet, ...parsed.streetCandidates],
+      { postcode, city, rawText }
+    );
+    if (anchor) {
       const [jA, jB] = await Promise.all([
-        findOsmIntersection(mainSt, fromName, anchorLat, anchorLon, 8000),
-        findOsmIntersection(mainSt, toName, anchorLat, anchorLon, 8000),
+        findOsmIntersection(mainSt, parsed.betweenStreets.fromStreet, anchor.lat, anchor.lon, 8000),
+        findOsmIntersection(mainSt, parsed.betweenStreets.toStreet, anchor.lat, anchor.lon, 8000),
       ]);
       if (jA && jB) {
-        result.method = 'DAWA + OpenStreetMap-kryds';
+        result.method = 'OpenStreetMap tværvejskryds';
         result.confidence = 'high';
-        result.postcode = streetCenter?.postcode || postcode;
-        result.city = streetCenter?.city || city;
+        result.primaryStreet = anchor.name || mainSt;
+        result.postcode = anchor.postcode || postcode;
+        result.city = anchor.city || city;
         result.endpoints = [
           [jA.lat, jA.lon],
           [jB.lat, jB.lon],
@@ -740,53 +763,50 @@ export async function resolveClosureWithDawa(parsed, { onProgress } = {}) {
       }
       if (jA || jB) {
         const hit = jA || jB;
-        result.method = 'DAWA + enkelt OpenStreetMap-kryds';
+        result.method = 'OpenStreetMap enkelt kryds';
         result.confidence = 'medium';
+        result.primaryStreet = anchor.name || mainSt;
+        result.postcode = anchor.postcode || postcode;
+        result.city = anchor.city || city;
         result.center = { lat: hit.lat, lon: hit.lon };
         result.labels = [hit.label];
-        result.notes.push('Kun ét af de to kryds blev fundet automatisk — finjustér strækningen på kortet eller via 2-punkts overlay.');
+        result.notes.push('Kun ét af de to kryds blev fundet automatisk — finjustér på kortet eller via 2-punkts overlay.');
         return result;
       }
     }
   }
 
-  // Strategy 3: Single house number (e.g. "Kirkegade 12")
+  // Strategy 3: Single house number
   if (parsed.singleHouseNumber) {
-    const st = validatedPrimary || parsed.singleHouseNumber.street;
-    report(`Slår ${st} ${parsed.singleHouseNumber.number} op i DAWA...`);
-    const hit = await dawaLookupHouseAddress(st, parsed.singleHouseNumber.number, { postcode });
+    const st = primaryStreet || parsed.singleHouseNumber.street;
+    report(`Slår ${st} ${parsed.singleHouseNumber.number} op i OpenStreetMap...`);
+    const hit = await lookupHouseAddress(st, parsed.singleHouseNumber.number, { postcode, city });
     if (hit) {
-      result.method = 'DAWA adresseopslag';
+      result.method = 'OpenStreetMap adresseopslag';
       result.confidence = 'medium';
+      result.primaryStreet = hit.name || st;
       result.postcode = hit.postcode || postcode;
       result.city = hit.city || city;
       result.center = { lat: hit.lat, lon: hit.lon };
       result.labels = [hit.label];
-      result.notes.push('Enkelt husnummer fundet — tegn spærringens udstrækning eller kalibrér skilteplanen med 2-punkts overlay.');
+      result.notes.push('Enkelt husnummer fundet — tegn spærringen på kortet eller kalibrér skilteplanen med 2-punkts overlay.');
       return result;
     }
   }
 
   // Strategy 4: Explicit street intersection (e.g. "Kirkegade / Egevej")
   if (parsed.junctions?.length) {
-    const [rawA, rawB] = parsed.junctions[0];
-    const [vA, vB] = await Promise.all([
-      dawaValidateStreet(rawA, { postcode, kommunekode }),
-      dawaValidateStreet(rawB, { postcode, kommunekode }),
-    ]);
-    const nameA = vA?.navn || rawA;
-    const nameB = vB?.navn || rawB;
-    const sc = await dawaLookupStreetCenter(nameA, { postcode });
-    const anchorLat = sc?.lat ?? postInfo?.lat;
-    const anchorLon = sc?.lon ?? postInfo?.lon;
-    if (Number.isFinite(anchorLat) && Number.isFinite(anchorLon)) {
-      report(`Finder krydset ${nameA} & ${nameB} i OpenStreetMap...`);
-      const j = await findOsmIntersection(nameA, nameB, anchorLat, anchorLon, 8000);
+    const [nameA, nameB] = parsed.junctions[0];
+    report(`Finder krydset ${nameA} & ${nameB} i OpenStreetMap...`);
+    const anchor = await lookupStreetDisambiguated(nameA, [nameB, ...parsed.streetCandidates], { postcode, city, rawText });
+    if (anchor) {
+      const j = await findOsmIntersection(nameA, nameB, anchor.lat, anchor.lon, 8000);
       if (j) {
-        result.method = 'DAWA + OpenStreetMap-kryds';
+        result.method = 'OpenStreetMap vejkryds';
         result.confidence = 'medium';
-        result.postcode = sc?.postcode || postcode;
-        result.city = sc?.city || city;
+        result.primaryStreet = anchor.name || nameA;
+        result.postcode = anchor.postcode || postcode;
+        result.city = anchor.city || city;
         result.center = { lat: j.lat, lon: j.lon };
         result.labels = [j.label];
         return result;
@@ -803,30 +823,39 @@ export async function resolveClosureWithDawa(parsed, { onProgress } = {}) {
     return result;
   }
 
-  // Strategy 6: Street center via DAWA
-  if (validatedPrimary) {
-    report(`Slår vejcentrum for "${validatedPrimary}" op i DAWA...`);
-    const sc = await dawaLookupStreetCenter(validatedPrimary, { postcode });
+  // Strategy 6: Street center via Photon/Nominatim with multi-street triangulation!
+  if (primaryStreet) {
+    report(`Slår "${primaryStreet}" op i OpenStreetMap (krydstjekker med sideveje/bynavn)...`);
+    const sc = await lookupStreetDisambiguated(primaryStreet, parsed.streetCandidates, { postcode, city, rawText });
     if (sc) {
-      result.method = 'DAWA vejopslag';
+      result.method = parsed.streetCandidates.length >= 2 ? 'OpenStreetMap vejopslag (multi-vej match)' : 'OpenStreetMap vejopslag';
       result.confidence = 'medium';
+      result.primaryStreet = sc.name || primaryStreet;
       result.postcode = sc.postcode || postcode;
       result.city = sc.city || city;
       result.center = { lat: sc.lat, lon: sc.lon };
-      result.labels = [`${sc.navn}${sc.postcode ? ', ' + sc.postcode + ' ' + sc.city : ''}`];
-      result.notes.push('Vejens område er fundet — brug "2-punkts kort-overlay" eller klik direkte på kortet for præcis spærringsstrækning.');
+      result.labels = [sc.label];
+      result.notes.push('Vejens område er fundet — brug "🎯 2-punkts overlay" eller klik på kortet for at sætte den præcise spærringsstrækning.');
       return result;
     }
   }
 
-  // Strategy 7: Postcode center via DAWA
-  if (postInfo && Number.isFinite(postInfo.lat) && Number.isFinite(postInfo.lon)) {
-    result.method = 'DAWA postnummer-centrum';
-    result.confidence = 'low';
-    result.center = { lat: postInfo.lat, lon: postInfo.lon };
-    result.labels = [`${postInfo.postcode} ${postInfo.city}`];
-    result.notes.push('Kun postnummer blev genkendt — brug "2-punkts kort-overlay" eller manuel tegning for at placere spærringen.');
-    return result;
+  // Strategy 7: Postcode / city center fallback
+  if (postcode || city) {
+    const q = [postcode, city, 'Danmark'].filter(Boolean).join(' ');
+    report(`Slår område "${postcode || city}" op i OpenStreetMap...`);
+    const hits = await photonSearchDk(q, 3);
+    const hit = hits[0] || (await nominatimSearchDk(q, 3))[0];
+    if (hit) {
+      result.method = 'OpenStreetMap postnummer/by';
+      result.confidence = 'low';
+      result.postcode = hit.postcode || postcode;
+      result.city = hit.city || city;
+      result.center = { lat: hit.lat, lon: hit.lon };
+      result.labels = [hit.label];
+      result.notes.push('Kun by/postnummer blev genkendt — brug "🎯 2-punkts overlay" eller manuel tegning for at placere spærringen.');
+      return result;
+    }
   }
 
   result.notes.push('Ingen kendt dansk adresse/vej fundet i teksten — brug søgefeltet eller 2-punkts kort-overlay.');
