@@ -188,6 +188,8 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.ok(matchPlaceNameInText('Vester Hornum', 'risevej vester hornu ebjergvej') >= 5, 'Skal matche bynavn beskåret ved kortkant');
   assert.ok(matchPlaceNameInText('Fjerritslev', 'fjerritsle', ['fjerritsle']) >= 4, 'Skal matche 1-tegns OCR/kant-afkortning');
   assert.equal(matchPlaceNameInText('Rebild Kommune', 'risevej vester hornu'), 0);
+  const pMulti = parseDanishClosureText('Nørregade\nJohs. Nielsens Vej\nDr. Ingrids Vej\nSøvej');
+  assert.ok(pMulti.streetCandidates.includes('Johs. Nielsens Vej') && pMulti.streetCandidates.includes('Dr. Ingrids Vej'), 'Skal fange danske flerords-personvejnavne');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {

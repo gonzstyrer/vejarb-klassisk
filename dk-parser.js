@@ -190,6 +190,12 @@ const STREET_WORD_RE = new RegExp(
   'gi'
 );
 
+// Case-sensitive Danish multi-word person/title streets (e.g. "Johs. Nielsens Vej", "Dr. Ingrids Vej", "Julius Poulsens Vej", "H. C. Andersens Boulevard")
+const MULTI_WORD_ROAD_RE = new RegExp(
+  `${DK_WB_START}((?:(?:[A-ZÆØÅ][a-zæøå]{0,5}\\.\\s+){1,2}|[A-ZÆØÅ][a-zæøå]{2,16}\\s+)[A-ZÆØÅ][a-zæøå]{2,18}s\\s+(?:Vej|Gade|All[eé]|Boulevard|Plads|Torv|Park|Bakke|Str[æa]de|Vænge|Toft))${DK_WB_END}`,
+  'g'
+);
+
 const STRICT_ROAD_SUFFIX_RE = /(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|toften|stien|boulevard|str[æa]de|gyde)$/i;
 
 const NOISE_STREET_WORDS = new Set([
@@ -498,6 +504,12 @@ export function parseDanishClosureText(rawText, fileName = '') {
       addStreet(st, detourSet.has(st.toLowerCase()) ? 0.5 : 2);
     }
   }
+  for (const sm of filtered.matchAll(MULTI_WORD_ROAD_RE)) {
+    const st = normalizeStreetToken(sm[1]);
+    if (!isLikelyNoiseStreet(st)) {
+      addStreet(st, detourSet.has(st.toLowerCase()) ? 0.5 : 2);
+    }
+  }
 
   // Boost street names paired with a 4-digit municipal road code in title blocks (e.g. "4910 LYNGBRO")
   const roadCodeRe = /\b[1-9]\d{3}[ \t]+([A-ZÆØÅ][A-Za-zÆØÅæøå\-]{3,28})\b/g;
@@ -774,6 +786,10 @@ function danishSpellingVariants(s) {
   // Silent-d variations common in Danish road/place names (e.g. Vildsundvej <-> Vilsundvej, Guldager <-> Gulager)
   if (/ld[bcdfghjklmnpqrstvwxz]/i.test(orig)) add(orig.replace(/ld([bcdfghjklmnpqrstvwxz])/gi, 'l$1'));
   if (/nd[bcdfghjklmnpqrstvwxz]/i.test(orig)) add(orig.replace(/nd([bcdfghjklmnpqrstvwxz])/gi, 'n$1'));
+  // Common Danish street-name abbreviations (Dr. -> Dronning, Gl. -> Gammel, Sct./Skt. -> Sankt)
+  if (/^Dr\.\s+/i.test(orig)) add(orig.replace(/^Dr\.\s+/i, 'Dronning '));
+  if (/^Gl\.\s+/i.test(orig)) add(orig.replace(/^Gl\.\s+/i, 'Gammel '));
+  if (/^S[ck]t\.\s+/i.test(orig)) add(orig.replace(/^S[ck]t\.\s+/i, 'Sankt '));
   return out;
 }
 
@@ -862,13 +878,14 @@ export async function lookupStreetDisambiguated(
 ) {
   const st = normalizeStreetToken(primaryStreet);
   if (!st) return null;
-  // When an explicit postcode or municipality is given, search nationwide (so e.g. 7620 Lemvig works even if region=nordjylland);
-  // when neither is given, bias strongly to user's selected region first!
-  const hasExplicitArea = Boolean(postcode || municipality || city);
+  // Only disable regional preference when we have a verified postcode/municipality anchor
+  // (prevents unverified filename words like "Store" from pushing common street lookups outside the region!)
+  const hasExplicitArea = Boolean(postcodeAnchor || muniAnchor || postcode || municipality);
   const effRegion = hasExplicitArea ? 'dk' : regionId;
 
-  const queryFor = async (streetStr) => {
-    const q = [streetStr, postcode, city || municipality].filter(Boolean).join(' ');
+  const queryFor = async (streetStr, overrideArea = '') => {
+    const areaPart = overrideArea || [postcode, city || municipality].filter(Boolean).join(' ');
+    const q = [streetStr, areaPart].filter(Boolean).join(' ');
     const sLow = streetStr.toLowerCase();
     const hasNameMatch = (arr) =>
       arr.some((h) => {
@@ -879,16 +896,22 @@ export async function lookupStreetDisambiguated(
     // Do NOT accept Photon fallback hits on an unrelated road in the same town (e.g. "Vestergade" when searching "Manstrupvej")
     if (!hits.length || !hasNameMatch(hits)) {
       const nomHits = filterByPostcode(await nominatimSearchDk(q, 15, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
-      if (nomHits.length) hits = nomHits;
+      if (nomHits.length && hasNameMatch(nomHits)) hits = nomHits;
+      else if (!hits.length && nomHits.length) hits = nomHits;
+    }
+    // If query with unverified city failed, retry street alone inside regionId BEFORE falling back nationwide!
+    if ((!hits.length || !hasNameMatch(hits)) && !overrideArea && city && !postcode && !municipality && regionId !== 'dk') {
+      const regHits = await nominatimSearchDk(streetStr, 15, { regionId, bounded: true });
+      if (regHits.length && hasNameMatch(regHits)) hits = regHits;
     }
     // If bounded regional search found nothing, try nationwide
-    if ((!hits.length || !hasNameMatch(hits)) && effRegion !== 'dk') {
+    if ((!hits.length || !hasNameMatch(hits)) && effRegion !== 'dk' && !overrideArea) {
       const dkHits = await nominatimSearchDk(streetStr, 15, { regionId: 'dk', bounded: false });
       if (dkHits.length && hasNameMatch(dkHits)) hits = dkHits;
     }
-    // If postcode/city query returned nothing (or bogus city hint), try street alone in region or near postcodeAnchor
-    if (!hits.length || !hasNameMatch(hits)) {
-      const broad = await nominatimSearchDk(streetStr, 15, { regionId: regionId, bounded: !postcode && regionId !== 'dk' });
+    // If postcode/city query returned nothing, try street near postcodeAnchor or inside regionId
+    if ((!hits.length || !hasNameMatch(hits)) && !overrideArea) {
+      const broad = await nominatimSearchDk(streetStr, 15, { regionId, bounded: !postcode && regionId !== 'dk' });
       const filteredBroad = postcodeAnchor
         ? broad.filter((h) => distMetersSimple(h, postcodeAnchor) <= 18000)
         : filterByPostcode(broad, postcode);
@@ -909,25 +932,83 @@ export async function lookupStreetDisambiguated(
 
   const stLow = st.toLowerCase();
   const altLows = danishSpellingVariants(st).map((v) => v.toLowerCase());
-  const exactName = candidates.filter((c) => {
-    const cn = String(c.name || '').toLowerCase();
-    return cn === stLow || altLows.includes(cn);
-  });
-  const pool = exactName.length ? exactName : candidates;
-  if (pool.length === 1) return pool[0];
+  const filterExact = (arr) => {
+    const exact = arr.filter((c) => {
+      const cn = String(c.name || '').toLowerCase();
+      return cn === stLow || altLows.includes(cn);
+    });
+    return exact.length ? exact : arr;
+  };
+  let pool = filterExact(candidates);
 
   const textLow = String(rawText || '').toLowerCase();
   const textWords = [...new Set(textLow.match(/[a-zæøå]{5,}/g) || [])];
+  // Prioritize multi-word & longer street names as disambiguating neighbors (far more unique across Denmark than "Søvej"/"Østergade")
   const neighbors = (otherStreets || [])
     .filter((s) => s && s.toLowerCase() !== stLow)
-    .slice(0, 3);
+    .sort((a, b) => {
+      const aMulti = a.includes(' ') ? 1 : 0;
+      const bMulti = b.includes(' ') ? 1 : 0;
+      if (bMulti !== aMulti) return bMulti - aMulti;
+      return b.length - a.length;
+    })
+    .slice(0, 5);
+  const neighborHitsByName = new Map();
   const neighborHits = [];
   for (const ns of neighbors) {
-    const nq = [ns, postcode || city || municipality].filter(Boolean).join(' ');
-    let h = await photonSearchDk(nq, 5, { regionId: effRegion });
-    if (!h.length) h = await nominatimSearchDk(nq, 4, { regionId: effRegion, bounded: effRegion !== 'dk' });
-    neighborHits.push(...h);
+    const nsVariants = [ns, ...danishSpellingVariants(ns)];
+    let bestH = [];
+    for (const nv of nsVariants) {
+      const nq = [nv, postcode || municipality].filter(Boolean).join(' ');
+      const nvLow = nv.toLowerCase();
+      let h = await photonSearchDk(nq, 8, { regionId: effRegion });
+      const okName = (arr) => arr.some((x) => String(x.name || '').toLowerCase() === nvLow);
+      if (!h.length || !okName(h)) {
+        const nh = await nominatimSearchDk(nq, 10, { regionId: effRegion, bounded: effRegion !== 'dk' });
+        if (nh.length) h = nh;
+      }
+      const cleanH = h.filter((x) => String(x.name || '').toLowerCase() === nvLow);
+      if (cleanH.length) {
+        bestH = cleanH;
+        break;
+      }
+      if (!bestH.length && h.length) bestH = h;
+    }
+    if (bestH.length) {
+      neighborHitsByName.set(ns.toLowerCase(), bestH);
+      neighborHits.push(...bestH);
+    }
   }
+
+  // Rarity-inverted co-occurrence: if a very common primary street (e.g. Nørregade/Søndergade/Vestergade)
+  // did not overlap with the RAREST neighbor street in its top-15 results (even if it overlapped a common neighbor like Søvej),
+  // anchor on the rarest neighbor(s) and re-query primaryStreet in those towns!
+  const rareGroups = [...neighborHitsByName.values()].sort((a, b) => a.length - b.length);
+  const rarestMatchedInPool =
+    rareGroups.length > 0 &&
+    pool.some((cand) => rareGroups[0].some((nh) => distMetersSimple(cand, nh) <= 3500));
+  if (!rarestMatchedInPool && rareGroups.length > 0 && !postcode) {
+    const probedAreas = new Set();
+    const extraHits = [];
+    for (const grp of rareGroups.slice(0, 2)) {
+      for (const nh of grp.slice(0, 3)) {
+        const area = [nh.postcode, nh.city].filter(Boolean).join(' ').trim();
+        if (!area || probedAreas.has(area.toLowerCase())) continue;
+        probedAreas.add(area.toLowerCase());
+        const localHits = await queryFor(st, area);
+        for (const lh of localHits) {
+          if (distMetersSimple(lh, nh) <= 3500) extraHits.push(lh);
+        }
+        if (probedAreas.size >= 4) break;
+      }
+      if (extraHits.length) break;
+    }
+    if (extraHits.length) {
+      pool = filterExact([...pool, ...extraHits]);
+    }
+  }
+
+  if (pool.length === 1) return pool[0];
 
   let best = pool[0];
   let bestScore = -Infinity;
