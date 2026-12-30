@@ -1848,7 +1848,11 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       result.city = hit.city || hCity || city;
       result.center = { lat: hit.lat, lon: hit.lon };
       result.labels = [hit.label];
-      result.notes.push('Enkelt husnummer fundet — tegn spærringen på kortet eller kalibrér skilteplanen med 2-punkts overlay.');
+      const snapped = await snapCoordToNamedRoadOsm(result.center, [result.primaryStreet], 220);
+      if (snapped && snapped.distFromCoordM <= 120 && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+        result.endpoints = snapped.segment;
+      }
+      result.notes.push('Enkelt husnummer fundet — finjustér evt. spærringen ved at trække i punkterne på kortet.');
       return result;
     }
   }
@@ -1974,7 +1978,11 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       result.city = sc.city || city;
       result.center = { lat: sc.lat, lon: sc.lon };
       result.labels = [sc.label];
-      result.notes.push('Vejens område er fundet — brug "🎯 2-punkts overlay" eller klik på kortet for at sætte den præcise spærringsstrækning.');
+      const snapped = await snapCoordToNamedRoadOsm(result.center, [mainRoadName], 220);
+      if (snapped && snapped.distFromCoordM <= 120 && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+        result.endpoints = snapped.segment;
+      }
+      result.notes.push('Vejens område er fundet — brug "🎯 2-punkts overlay" eller træk i punkterne for at sætte den præcise spærringsstrækning.');
       return result;
     }
   }
