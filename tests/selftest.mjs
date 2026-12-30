@@ -23,6 +23,8 @@ import {
   extractGeoPdfFromBytes,
   cleanOcrText,
   TITLE_BLOCK_CROPS,
+  MAP_OCR_TILES,
+  applyWhiteAnchoredContrast,
 } from '../doc-extract.js';
 import { computeHelmertTransform, selectBestAutoTransform } from '../geo-overlay.js';
 import { extractPdfRedVectorPaths, detectClosureFeaturesFromImageData } from '../cv-detect.js';
@@ -112,7 +114,7 @@ async function renderPdfPageToCanvas(page, maxSide = 2600) {
   return { canvas, ctx };
 }
 
-function makeNodeOcrSubCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 2000) {
+function makeNodeOcrSubCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 2000, { whiteAnchored = false } = {}) {
   const { createCanvas } = napiCanvasMod;
   const sx = cropBox ? Math.round(cropBox.x * sourceCanvas.width) : 0;
   const sy = cropBox ? Math.round(cropBox.y * sourceCanvas.height) : 0;
@@ -132,13 +134,42 @@ function makeNodeOcrSubCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, max
   ctx.drawImage(sourceCanvas, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
   ctx.restore();
   const imgData = ctx.getImageData(0, 0, out.width, out.height);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const c = Math.max(0, Math.min(255, (lum - 128) * 1.45 + 128));
-    d[i] = d[i + 1] = d[i + 2] = c;
+  if (whiteAnchored) {
+    applyWhiteAnchoredContrast(imgData);
+  } else {
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const c = Math.max(0, Math.min(255, (lum - 128) * 1.45 + 128));
+      d[i] = d[i + 1] = d[i + 2] = c;
+    }
   }
   ctx.putImageData(imgData, 0, 0);
+  return out;
+}
+
+async function runNodeTiledMapOcr(page, cacheKey = '') {
+  if (cacheKey && Object.prototype.hasOwnProperty.call(ocrCache, cacheKey)) {
+    return ocrCache[cacheKey];
+  }
+  if (!tesseractWorker) {
+    const { createWorker } = await import('tesseract.js');
+    tesseractWorker = await createWorker('dan');
+  }
+  const { canvas } = await renderPdfPageToCanvas(page, 3200);
+  await tesseractWorker.setParameters({ tessedit_pageseg_mode: '11' });
+  const parts = [];
+  for (const tile of MAP_OCR_TILES) {
+    const sub = makeNodeOcrSubCanvas(canvas, 0, tile, 1800, { whiteAnchored: true });
+    const res = await tesseractWorker.recognize(sub.toBuffer('image/png'));
+    const txt = cleanOcrText(res?.data?.text || '');
+    if (txt) parts.push(txt);
+  }
+  const out = { text: parts.join('\n') };
+  if (cacheKey) {
+    ocrCache[cacheKey] = out;
+    ocrCacheDirty = true;
+  }
   return out;
 }
 
@@ -278,6 +309,24 @@ async function runSingleCase(rec, matchedFile) {
           pred.usedOcr = true;
         }
       } catch {}
+    }
+
+    // Pass 4: Tiled high-contrast map OCR when standard OCR still found no coords and < 2 streets without postcode
+    if (USE_OCR && needsMapOcr) {
+      const afterStd = parseDanishClosureText(
+        [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n'),
+        rec.fileName
+      );
+      if (!afterStd.coords && (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 2 && !afterStd.postcode))) {
+        try {
+          const tileKey = `ocr_tiles_v1|${path.basename(matchedFile)}|${stat.size}`;
+          const tileOcr = await runNodeTiledMapOcr(page, tileKey);
+          if (tileOcr?.text) {
+            ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
+            pred.usedOcr = true;
+          }
+        } catch {}
+      }
     }
 
     if (typeof pdf.destroy === 'function') await pdf.destroy();

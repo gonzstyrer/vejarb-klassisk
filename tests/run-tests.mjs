@@ -17,7 +17,7 @@ import {
   findOsmIntersection,
   setGeoCacheHooks,
 } from '../dk-parser.js';
-import { extractGeoPdfFromBytes, reconstructPdfTextRuns } from '../doc-extract.js';
+import { extractGeoPdfFromBytes, reconstructPdfTextRuns, applyWhiteAnchoredContrast } from '../doc-extract.js';
 import {
   latLonToMercator,
   mercatorToLatLon,
@@ -336,6 +336,11 @@ await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele 
   const vp = { width: 1000, height: 800, convertToViewportPoint: (x, y) => [x, 800 - y] };
   const runs = reconstructPdfTextRuns(items, vp);
   assert.ok(runs.some((r) => r.str === 'Vildsundvej'), `Forventede samlet "Vildsundvej", fik: ${JSON.stringify(runs.map((r) => r.str))}`);
+  // White-anchored contrast darkens light-gray street labels (160) while keeping white road background (240) pure white
+  const img = { data: new Uint8ClampedArray([160, 160, 160, 255, 240, 240, 240, 255]) };
+  applyWhiteAnchoredContrast(img);
+  assert.ok(img.data[0] < 60, `Lysegrå vejtekst (160) skal gøres mørk (< 60), fik ${img.data[0]}`);
+  assert.equal(img.data[4], 255, 'Hvid kortbaggrund (240) skal forblive hvid (255)');
 });
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {

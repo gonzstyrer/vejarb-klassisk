@@ -1,6 +1,6 @@
 // PDF-tekst med layout/titelblok, GeoPDF-detektion og lokal dansk OCR (Tesseract.js) — 100 % uden AI
 
-import { utm32ToLatLon } from './dk-parser.js';
+import { utm32ToLatLon, parseDanishClosureText } from './dk-parser.js';
 
 const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 
@@ -238,8 +238,28 @@ export const TITLE_BLOCK_CROPS = [
   { name: 'top-banner', x: 0.0, y: 0.0, w: 1.0, h: 0.2 },
 ];
 
+// 2x2 overlapping map tiles for rescuing small light-gray Standardkort/Geodatastyrelsen street labels
+export const MAP_OCR_TILES = [
+  { name: 'nw', x: 0.04, y: 0.06, w: 0.5, h: 0.45 },
+  { name: 'ne', x: 0.46, y: 0.06, w: 0.5, h: 0.45 },
+  { name: 'sw', x: 0.04, y: 0.47, w: 0.5, h: 0.45 },
+  { name: 'se', x: 0.46, y: 0.47, w: 0.5, h: 0.45 },
+];
+
+// White-anchored contrast stretches light-gray Danish map labels (lum 130..195) into crisp dark ink while keeping map backgrounds white
+export function applyWhiteAnchoredContrast(imgData) {
+  const d = imgData?.data;
+  if (!d) return imgData;
+  for (let i = 0; i < d.length; i += 4) {
+    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const v = Math.max(0, Math.min(255, (lum - 222) * 3.4 + 255));
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  return imgData;
+}
+
 // Preprocess a canvas to grayscale + high contrast for better classic OCR accuracy
-function makeOcrCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 2400) {
+function makeOcrCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 2400, { whiteAnchored = false } = {}) {
   const sx = cropBox ? Math.round(cropBox.x * sourceCanvas.width) : 0;
   const sy = cropBox ? Math.round(cropBox.y * sourceCanvas.height) : 0;
   const sw = cropBox ? Math.max(1, Math.round(cropBox.w * sourceCanvas.width)) : sourceCanvas.width;
@@ -264,11 +284,15 @@ function makeOcrCanvas(sourceCanvas, rotationDeg = 0, cropBox = null, maxSide = 
   ctx.restore();
 
   const imgData = ctx.getImageData(0, 0, out.width, out.height);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const contrasted = Math.max(0, Math.min(255, (lum - 128) * 1.45 + 128));
-    d[i] = d[i + 1] = d[i + 2] = contrasted;
+  if (whiteAnchored) {
+    applyWhiteAnchoredContrast(imgData);
+  } else {
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const contrasted = Math.max(0, Math.min(255, (lum - 128) * 1.45 + 128));
+      d[i] = d[i + 1] = d[i + 2] = contrasted;
+    }
   }
   ctx.putImageData(imgData, 0, 0);
   return out;
@@ -344,7 +368,22 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
     }
   }
 
-  const combined = [...titleParts, best.text].filter(Boolean).join('\n');
+  let combined = [...titleParts, best.text].filter(Boolean).join('\n');
+
+  // Pass 4: Tiled high-contrast map OCR when standard passes found no coords and < 2 streets (rescues light-gray Standardkort labels)
+  const prelim = parseDanishClosureText(combined);
+  if (!prelim.coords && (!prelim.primaryStreet || (prelim.streetCandidates.length < 2 && !prelim.postcode))) {
+    const tileParts = [];
+    for (const tile of MAP_OCR_TILES) {
+      const tileCanvas = makeOcrCanvas(sourceCanvas, 0, tile, 1800, { whiteAnchored: true });
+      const res = await runPass(tileCanvas, `Aflæser kortudsnit (${tile.name})`, '11');
+      if (res.text) tileParts.push(res.text);
+    }
+    if (tileParts.length) {
+      combined = [combined, ...tileParts].filter(Boolean).join('\n');
+    }
+  }
+
   return {
     text: combined,
     titleText: titleParts.join('\n'),

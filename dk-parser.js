@@ -247,10 +247,10 @@ function isLikelyNoiseStreet(name) {
   return false;
 }
 
-// Repair common Tesseract Danish OCR corruptions of trailing "-vej" ("ve;", "ve)", "ve:", "ve,", "ve]")
+// Repair common Tesseract Danish OCR corruptions of trailing "-vej" ("ve;", "ve)", "ve:", "ve]")
 export function fixDanishOcrRoadTypos(text) {
   return String(text || '').replace(
-    /([A-Za-zÆØÅæøå]{3,})(ve)[;:)\]!,](?![A-Za-zÆØÅæøå])/gi,
+    /([A-Za-zÆØÅæøå]{3,})(ve)[;:)\]]+(?![A-Za-zÆØÅæøå])/gi,
     (_, stem, ve) => `${stem}${ve}${ve === 'VE' ? 'J' : 'j'}`
   );
 }
@@ -466,7 +466,10 @@ export function parseDanishClosureText(rawText, fileName = '') {
 
   const counts = new Map();
   const addStreet = (name, weight = 1) => {
-    const norm = normalizeStreetToken(name);
+    const rawStr = String(name || '').trim();
+    // Skip lowercase-initial OCR fragments clipped on the left (e.g. "ørregade", "ndvej", "gselgardvej")
+    if (rawStr && /^[a-zæøå]/.test(rawStr)) return;
+    const norm = normalizeStreetToken(rawStr);
     if (isLikelyNoiseStreet(norm)) return;
     const key = norm.toLowerCase();
     const prev = counts.get(key) || { name: norm, score: 0 };
@@ -866,16 +869,31 @@ export async function lookupStreetDisambiguated(
 
   const queryFor = async (streetStr) => {
     const q = [streetStr, postcode, city || municipality].filter(Boolean).join(' ');
+    const sLow = streetStr.toLowerCase();
+    const hasNameMatch = (arr) =>
+      arr.some((h) => {
+        const hn = String(h.name || '').toLowerCase();
+        return hn === sLow || hn.includes(sLow) || sLow.includes(hn);
+      });
     let hits = filterByPostcode(await photonSearchDk(q, 12, { regionId: effRegion }), postcode);
-    if (!hits.length) hits = filterByPostcode(await nominatimSearchDk(q, 15, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
-    // If bounded regional search found nothing, try nationwide
-    if (!hits.length && effRegion !== 'dk') {
-      hits = await nominatimSearchDk(streetStr, 15, { regionId: 'dk', bounded: false });
+    // Do NOT accept Photon fallback hits on an unrelated road in the same town (e.g. "Vestergade" when searching "Manstrupvej")
+    if (!hits.length || !hasNameMatch(hits)) {
+      const nomHits = filterByPostcode(await nominatimSearchDk(q, 15, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
+      if (nomHits.length) hits = nomHits;
     }
-    // If postcode query returned nothing, try street + city/municipality or nationwide and filter near postcodeAnchor!
-    if (!hits.length && (postcode || city || municipality)) {
-      const broad = await nominatimSearchDk(streetStr, 15, { regionId: 'dk' });
-      hits = postcodeAnchor ? broad.filter((h) => distMetersSimple(h, postcodeAnchor) <= 18000) : filterByPostcode(broad, postcode);
+    // If bounded regional search found nothing, try nationwide
+    if ((!hits.length || !hasNameMatch(hits)) && effRegion !== 'dk') {
+      const dkHits = await nominatimSearchDk(streetStr, 15, { regionId: 'dk', bounded: false });
+      if (dkHits.length && hasNameMatch(dkHits)) hits = dkHits;
+    }
+    // If postcode/city query returned nothing (or bogus city hint), try street alone in region or near postcodeAnchor
+    if (!hits.length || !hasNameMatch(hits)) {
+      const broad = await nominatimSearchDk(streetStr, 15, { regionId: regionId, bounded: !postcode && regionId !== 'dk' });
+      const filteredBroad = postcodeAnchor
+        ? broad.filter((h) => distMetersSimple(h, postcodeAnchor) <= 18000)
+        : filterByPostcode(broad, postcode);
+      if (filteredBroad.length && hasNameMatch(filteredBroad)) hits = filteredBroad;
+      else if (broad.length && hasNameMatch(broad)) hits = broad;
     }
     return hits;
   };
@@ -1734,9 +1752,14 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
   }
 
   // Strategy 6: Street center via Photon/Nominatim with postcode, municipality, region & multi-street triangulation!
-  if (primaryStreet) {
-    report(`Slår "${primaryStreet}" op i OpenStreetMap (krydstjekker med kommune/sideveje)...`);
-    const sc = await lookupStreetDisambiguated(primaryStreet, parsed.streetCandidates, {
+  const streetTryOrder = [primaryStreet, ...(parsed.streetCandidates || [])].filter(Boolean);
+  const seenStreetTry = new Set();
+  for (const candStreet of streetTryOrder.slice(0, 4)) {
+    const k = candStreet.toLowerCase();
+    if (seenStreetTry.has(k)) continue;
+    seenStreetTry.add(k);
+    report(`Slår "${candStreet}" op i OpenStreetMap (krydstjekker med kommune/sideveje)...`);
+    const sc = await lookupStreetDisambiguated(candStreet, parsed.streetCandidates, {
       postcode,
       city,
       municipality,
@@ -1749,7 +1772,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       // Check if any secondary road from the plan/OCR actually intersects primaryStreet nearby:
       // on long rural roads (3-15 km), Nominatim's road midpoint is often kilometers away from the closure,
       // while a crossing side-road shown on the map pins the exact junction!
-      const mainRoadName = sc.name || primaryStreet;
+      const mainRoadName = sc.name || candStreet;
       const mainLow = mainRoadName.toLowerCase();
       const detourSet = new Set((parsed.detourStreets || []).map((s) => s.toLowerCase()));
       const crossCands = (parsed.streetCandidates || [])
@@ -1801,7 +1824,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
           ? 'OpenStreetMap vejopslag (kommune/multi-vej match)'
           : 'OpenStreetMap vejopslag';
       result.confidence = 'medium';
-      result.primaryStreet = sc.name || primaryStreet;
+      result.primaryStreet = mainRoadName;
       result.postcode = sc.postcode || postcode;
       result.city = sc.city || city;
       result.center = { lat: sc.lat, lon: sc.lon };
