@@ -805,20 +805,21 @@ function filterByPostcode(hits, postcode) {
   return sameRegion.length ? sameRegion : hits;
 }
 
-export async function lookupHouseAddress(streetName, houseNo, { postcode = '', city = '', regionId = 'dk' } = {}) {
+export async function lookupHouseAddress(streetName, houseNo, { postcode = '', city = '', regionId = 'dk', requireExactHouse = false } = {}) {
   const st = normalizeStreetToken(streetName);
   const nr = String(houseNo || '').trim().toUpperCase();
   if (!st || !nr) return null;
   const effRegion = postcode || city ? 'dk' : regionId;
   const q = [st, nr, postcode, city].filter(Boolean).join(' ');
-  let hits = filterByPostcode(await photonSearchDk(q, 6, { regionId: effRegion }), postcode);
-  let best = hits.find((h) => h.houseNo.toUpperCase() === nr) || hits[0];
-  if (!best || best.houseNo.toUpperCase() !== nr) {
-    const nomHits = filterByPostcode(await nominatimSearchDk(q, 5, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
-    const nomBest = nomHits.find((h) => h.houseNo.toUpperCase() === nr) || nomHits[0];
-    if (nomBest) best = nomBest;
+  let hits = filterByPostcode(await photonSearchDk(q, 8, { regionId: effRegion }), postcode);
+  let exact = hits.find((h) => h.houseNo.toUpperCase() === nr);
+  if (!exact) {
+    const nomHits = filterByPostcode(await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
+    exact = nomHits.find((h) => h.houseNo.toUpperCase() === nr);
+    if (!hits.length) hits = nomHits;
   }
-  return best || null;
+  if (exact) return exact;
+  return requireExactHouse ? null : hits[0] || null;
 }
 
 function levenshteinDistance(a, b) {
@@ -1822,24 +1823,38 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     return result;
   }
 
-  // Strategy 4: Single house number (respects regionId and multi-street context when no postcode/city is given!)
+  // Strategy 4: Single house number (prefers exact alphanumeric/specific house-number matches nationwide,
+  // otherwise respects regionId and multi-street context when no postcode/city is given!)
   if (parsed.singleHouseNumber) {
     const st = primaryStreet || parsed.singleHouseNumber.street;
+    const nr = parsed.singleHouseNumber.number;
     let hPostcode = postcode;
     let hCity = city;
-    if (!hPostcode && !hCity && !municipality && parsed.streetCandidates.length >= 2) {
-      const disamb = await lookupStreetDisambiguated(st, parsed.streetCandidates, { regionId, rawText });
-      if (disamb) {
-        hPostcode = disamb.postcode || '';
-        hCity = disamb.city || '';
+    let hit = null;
+
+    // Specific alphanumeric house numbers (e.g. "59F", "12B") are often unique in Denmark — check exact match first!
+    if (!hPostcode && !hCity && !municipality && /[A-Z]$/.test(nr)) {
+      hit = await lookupHouseAddress(st, nr, { regionId, requireExactHouse: true });
+      if (!hit && regionId !== 'dk') {
+        hit = await lookupHouseAddress(st, nr, { regionId: 'dk', requireExactHouse: true });
       }
     }
-    report(`Slår ${st} ${parsed.singleHouseNumber.number} op i OpenStreetMap...`);
-    const hit = await lookupHouseAddress(st, parsed.singleHouseNumber.number, {
-      postcode: hPostcode,
-      city: hCity,
-      regionId,
-    });
+
+    if (!hit) {
+      if (!hPostcode && !hCity && !municipality && parsed.streetCandidates.length >= 2) {
+        const disamb = await lookupStreetDisambiguated(st, parsed.streetCandidates, { regionId, rawText });
+        if (disamb) {
+          hPostcode = disamb.postcode || '';
+          hCity = disamb.city || '';
+        }
+      }
+      report(`Slår ${st} ${nr} op i OpenStreetMap...`);
+      hit = await lookupHouseAddress(st, nr, {
+        postcode: hPostcode,
+        city: hCity,
+        regionId,
+      });
+    }
     if (hit) {
       result.method = 'OpenStreetMap adresseopslag';
       result.confidence = 'medium';
