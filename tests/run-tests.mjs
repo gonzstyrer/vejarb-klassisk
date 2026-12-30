@@ -13,6 +13,7 @@ import {
   parseDanishClosureText,
   fixDanishOcrRoadTypos,
   matchPlaceNameInText,
+  extractMapPlaceCandidates,
   snapCoordToNamedRoadOsm,
   findOsmIntersection,
   setGeoCacheHooks,
@@ -194,6 +195,8 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.ok(pMulti.streetCandidates.includes('Johs. Nielsens Vej') && pMulti.streetCandidates.includes('Dr. Ingrids Vej'), 'Skal fange danske flerords-personvejnavne');
   assert.equal(parseDanishClosureText('Idrætsvej 1072 fejl').postcode, '', 'Nøgent 1000-1799 OCR-tal uden København må ikke tolkes som postnummer');
   assert.equal(parseDanishClosureText('Bredgade, 1072 København K').postcode, '1072', 'Ægte københavnsk postnummer med bynavn skal bevares');
+  const mapPlaces = extractMapPlaceCandidates('Papirformat: A4\ndum Hemdrup Skarp Salling Lolho', 'Lundbyvej');
+  assert.ok(mapPlaces.includes('Skarp Salling') && mapPlaces.includes('Hemdrup'), 'Skal udtrække landsbynavne fra kort-OCR');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {

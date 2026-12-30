@@ -842,6 +842,35 @@ function levenshteinDistance(a, b) {
   return dp[n];
 }
 
+// Extract clean Capitalized Danish village/town candidates from OCR/PDF map text (for rural road disambiguation)
+export function extractMapPlaceCandidates(rawText, excludeStreet = '') {
+  const s = String(rawText || '');
+  if (!s) return [];
+  const exLow = String(excludeStreet || '').toLowerCase();
+  const stopRe =
+    /^(?:papirformat|skilteplan|afmærkning|afmærkningsplan|omkørsel|omkørselsplan|spærring|spærret|arbejdsområde|arbejdskørsel|gennemkørsel|entreprenør|signaturer|kommune|region|danmark|geodatastyrelsen|geodanmark|dataforsyningen|standardkort|projekter|skilte|rediger|kontakt|hjælp|tilladelse|bilag|etape|tegning|oversigt|trafikudmelding|ansvarlig|forventet|kilometrering|tilrettelægges|arbejdet|adgang|aftalt|skolen|betonklods|trafikværn|autoværn|tavlestander|signalstander|spolearbejde|asfaltarbejde|fjernvarme|vejnavn|adresse|strækning|lokation|koordinat)$/i;
+  const seen = new Set();
+  const out = [];
+  // Prefer 2-word Danish village names first (e.g. "Skarp Salling", "Vester Hornum", "Øster Jølby")
+  const twoWordRe = /(?<![A-Za-zÆØÅæøå])((?:Vester|Øster|Nørre|Sønder|Store|Lille|Skarp|Gammel|Ny|Over|Neder)\s+[A-ZÆØÅ][a-zæøå]{3,16})(?![A-Za-zÆØÅæøå])/g;
+  for (const m of s.matchAll(twoWordRe)) {
+    const w = m[1].trim();
+    const k = w.toLowerCase();
+    if (k === exLow || STRICT_ROAD_SUFFIX_RE.test(w) || seen.has(k)) continue;
+    seen.add(k);
+    out.push(w);
+  }
+  const singleRe = /(?<![A-Za-zÆØÅæøå])([A-ZÆØÅ][a-zæøå]{5,18})(?![A-Za-zÆØÅæøå])/g;
+  for (const m of s.matchAll(singleRe)) {
+    const w = m[1].trim();
+    const k = w.toLowerCase();
+    if (k === exLow || STRICT_ROAD_SUFFIX_RE.test(w) || stopRe.test(w) || isLikelyNoiseStreet(w) || seen.has(k)) continue;
+    seen.add(k);
+    out.push(w);
+  }
+  return out.slice(0, 4);
+}
+
 // Match a candidate's town/village/locality name against document/OCR text, tolerating map-border truncation
 // (e.g. "Vester Hornum" clipped to "Vester Hornu") and 1-char OCR typos on longer place names.
 export function matchPlaceNameInText(placeName, textLow, textWords = null) {
@@ -1012,6 +1041,37 @@ export async function lookupStreetDisambiguated(
     }
   }
 
+  // Rural map village-anchor disambiguation: when a road exists in multiple municipalities and had no matching
+  // neighbor streets or postcode/municipality anchor, look up clean Capitalized village/town words from map OCR
+  // (e.g. "Hemdrup", "Skarp Salling") and score/probe candidates within <= 6 km of those villages!
+  const placeAnchors = [];
+  if (pool.length >= 2 && !postcodeAnchor && !muniAnchor && neighborHits.length === 0 && rawText) {
+    const placeWords = extractMapPlaceCandidates(rawText, st);
+    for (const pw of placeWords.slice(0, 3)) {
+      const pHits = await nominatimSearchDk(pw, 4, { regionId: effRegion, bounded: effRegion !== 'dk' });
+      const settlements = pHits.filter((h) => /village|hamlet|town|suburb|city|locality|administrative/i.test(h.type));
+      placeAnchors.push(...settlements.slice(0, 2));
+    }
+    // If none of the top-15 road candidates sit near a detected village, probe primaryStreet in that village/postcode!
+    const hasPlaceOverlap = pool.some((c) => placeAnchors.some((pa) => distMetersSimple(c, pa) <= 6500));
+    if (!hasPlaceOverlap && placeAnchors.length) {
+      const extraPlaceHits = [];
+      const probed = new Set();
+      for (const pa of placeAnchors.slice(0, 3)) {
+        const area = [pa.postcode, pa.city].filter(Boolean).join(' ').trim();
+        if (!area || probed.has(area.toLowerCase())) continue;
+        probed.add(area.toLowerCase());
+        const localHits = await queryFor(st, area);
+        for (const lh of localHits) {
+          if (distMetersSimple(lh, pa) <= 6500) extraPlaceHits.push(lh);
+        }
+      }
+      if (extraPlaceHits.length) {
+        pool = filterExact([...pool, ...extraPlaceHits]);
+      }
+    }
+  }
+
   if (pool.length === 1) return pool[0];
 
   let best = pool[0];
@@ -1061,6 +1121,15 @@ export async function lookupStreetDisambiguated(
       }
     }
     score += matchedNeighbors.size * 5;
+    if (placeAnchors.length) {
+      let bestPaDist = Infinity;
+      for (const pa of placeAnchors) {
+        const d = distMetersSimple(cand, pa);
+        if (d < bestPaDist) bestPaDist = d;
+      }
+      if (bestPaDist <= 4500) score += 10;
+      else if (bestPaDist <= 7500) score += 6;
+    }
     if (score > bestScore) {
       bestScore = score;
       best = cand;
