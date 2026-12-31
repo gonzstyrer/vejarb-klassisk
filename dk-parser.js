@@ -2510,18 +2510,31 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
           }
           let pts = [];
           let centerPt = pStop ? { lat: pStop.lat, lon: pStop.lon } : null;
+          const rDirect = await routeRoadPolylineOsrm(pA, pB);
           if (pStop) {
-            const [r1, r2] = await Promise.all([routeRoadPolylineOsrm(pA, pStop), routeRoadPolylineOsrm(pStop, pB)]);
-            if (r1 && r2) {
-              pts = [...r1.pts, ...r2.pts.slice(1)];
-              centerPt = polylineArcMidpoint(pts);
+            // If the direct road A -> B already passes within 900 m of the unserved hamlet/stop,
+            // keep the direct main road instead of making a spur U-turn into the hamlet's side lane!
+            let directDistToStop = Infinity;
+            if (rDirect?.pts?.length) {
+              for (const [lat, lon] of rDirect.pts) {
+                const d = distMetersSimple({ lat, lon }, pStop);
+                if (d < directDistToStop) directDistToStop = d;
+              }
+            }
+            if (rDirect && directDistToStop <= 900) {
+              pts = rDirect.pts;
+              centerPt = rDirect.mid;
             } else {
-              const rDirect = await routeRoadPolylineOsrm(pA, pB);
-              pts = rDirect ? rDirect.pts : [[pA.lat, pA.lon], [pStop.lat, pStop.lon], [pB.lat, pB.lon]];
-              centerPt = rDirect?.mid || { lat: pStop.lat, lon: pStop.lon };
+              const [r1, r2] = await Promise.all([routeRoadPolylineOsrm(pA, pStop), routeRoadPolylineOsrm(pStop, pB)]);
+              if (r1 && r2) {
+                pts = [...r1.pts, ...r2.pts.slice(1)];
+                centerPt = polylineArcMidpoint(pts);
+              } else {
+                pts = rDirect ? rDirect.pts : [[pA.lat, pA.lon], [pStop.lat, pStop.lon], [pB.lat, pB.lon]];
+                centerPt = rDirect?.mid || { lat: pStop.lat, lon: pStop.lon };
+              }
             }
           } else {
-            const rDirect = await routeRoadPolylineOsrm(pA, pB);
             if (rDirect) {
               pts = rDirect.pts;
               centerPt = rDirect.mid;
@@ -2641,10 +2654,13 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       }
 
       // When a long rural road's OSM midpoint sits > 700 m away from the plan's explicitly named village/town
-      // (e.g. "Døstrupvej" in Ravnkilde, "Skindbjergvej, Gammel Skørping"), snap the town anchor onto that road!
+      // (e.g. "Døstrupvej" near Ravnkilde, "Skindbjergvej, Gammel Skørping"), snap the town anchor onto that road
+      // if it actually passes close to the town; otherwise, when only the town was named in the filename/title,
+      // stay anchored on the named town instead of dragging > 450 m out onto a peripheral rural road!
       if (useCityOrigin) {
+        const hasExplicitStreet = Boolean(parsed.fileNameHints?.streets?.length || parsed.labeledStreets?.length);
         const snappedAtCity = await snapCoordToNamedRoadOsm(cityAnchor, [mainRoadName], 1400, { maxSnapM: 1200 });
-        if (snappedAtCity && snappedAtCity.distFromCoordM <= 1200) {
+        if (snappedAtCity && snappedAtCity.distFromCoordM <= (hasExplicitStreet ? 1200 : 450)) {
           result.method = 'OpenStreetMap vejopslag (by-anker vejsnap)';
           result.confidence = 'medium';
           result.primaryStreet = mainRoadName;
@@ -2655,6 +2671,16 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
           if (Array.isArray(snappedAtCity.segment) && snappedAtCity.segment.length >= 2) {
             result.endpoints = snappedAtCity.segment;
           }
+          return result;
+        }
+        if (!hasExplicitStreet && parsed.fileNameHints?.placeWords?.length) {
+          result.method = 'OpenStreetMap by-anker (by i filnavn/titel)';
+          result.confidence = 'medium';
+          result.primaryStreet = mainRoadName;
+          result.postcode = cityAnchor.postcode || sc.postcode || postcode;
+          result.city = cityAnchor.city || city;
+          result.center = { lat: cityAnchor.lat, lon: cityAnchor.lon };
+          result.labels = [cityAnchor.label || city];
           return result;
         }
       }
