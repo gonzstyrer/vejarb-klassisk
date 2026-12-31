@@ -15,7 +15,7 @@ import {
   extractGeoPdfFromBytes,
   geoPdfControlPairs,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261231b';
+} from './doc-extract.js?v=20261231d';
 import {
   computeHelmertTransform,
   computeAffineTransform,
@@ -24,7 +24,7 @@ import {
   selectBestAutoTransform,
   projectClosureThroughTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261231c';
+} from './geo-overlay.js?v=20261231d';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -878,7 +878,9 @@ function handleCalibrationMapClick(lat, lon) {
     updateCalibUI();
   } else {
     state.calib.g2 = { lat, lon };
-    const tf = computeHelmertTransform(state.calib.p1, state.calib.p2, state.calib.g1, state.calib.g2);
+    const active = state.plans[state.activePlanIdx];
+    const aspect = active?.canvas?.width && active?.canvas?.height ? active.canvas.width / active.canvas.height : 1;
+    const tf = computeHelmertTransform(state.calib.p1, state.calib.p2, state.calib.g1, state.calib.g2, { aspect });
     cancelCalibration();
     if (!tf) {
       setStatus('De to kalibreringspunkter lå for tæt på hinanden — prøv igen med to punkter længere fra hinanden.', true);
@@ -916,7 +918,11 @@ function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering', { 
     if (meta) {
       meta.textContent = `${sourceLabel} · rotation ${transform.rotationDeg}°`;
     }
-    const hasCv = Boolean(active.cvResult?.redSegments?.length || active.cvResult?.o45Candidates?.length >= 2);
+    const hasCv = Boolean(
+      active.cvResult?.redSegments?.length ||
+        active.cvResult?.o45Candidates?.length >= 2 ||
+        (active.cvResult?.o45Candidates?.length === 1 && (active.cvResult?.yellowSigns?.length || 0) >= 3)
+    );
     projBtn?.classList.toggle('hidden', !hasCv);
 
     // Ensure drawing mode is ready right away for click-through drawing on the overlay
@@ -961,27 +967,45 @@ async function projectDetectedCvToMap() {
       redVectors: cv.vectorRedCount > 0 ? cv.redSegments.filter((s) => s.source === 'pdf-red-vector') : [],
       redSegments: cv.redSegments || [],
       o45Candidates: cv.o45Candidates || [],
+      yellowSigns: cv.yellowSigns || [],
     },
     { anchorCenter }
   );
 
   const projectedSegs = [];
   if (proj?.center) {
+    const isGeoPdf = tf.kind === 'affine';
+    const maxSnapDistM = isGeoPdf ? 90 : tf.scaleMPerUnit > 4000 ? 480 : 260;
     const roadCands = [preferredRoad, ...(state.lastParsed?.streetCandidates || [])].filter(Boolean);
     const snapped =
       $('chk-snap-road')?.checked && roadCands.length
-        ? await snapCoordToNamedRoadOsm(proj.center, roadCands, 350)
+        ? await snapCoordToNamedRoadOsm(proj.center, roadCands, Math.max(180, maxSnapDistM + 60), { maxSnapM: maxSnapDistM })
         : null;
-    if (snapped && snapped.distFromCoordM <= 260 && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+    if (snapped && snapped.distFromCoordM <= maxSnapDistM && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
       projectedSegs.push(snapped.segment);
-    } else if (proj.segments?.length) {
-      for (const gpsPts of proj.segments.slice(0, 3)) {
-        if (gpsPts.length >= 2) {
-          const s = $('chk-snap-road')?.checked
-            ? await snapPointsToRoadOsrm([gpsPts[0], gpsPts[gpsPts.length - 1]], preferredRoad)
-            : gpsPts;
-          projectedSegs.push(s);
+    } else {
+      // Guard: never let a coarse unsnapped Auto-overlay drag an explicitly named filename road > 650 m off-road
+      if (!isGeoPdf && anchorCenter && state.lastParsed?.fileNameHints?.streets?.length) {
+        const dLat = (proj.center.lat - anchorCenter.lat) * 111320;
+        const dLon = (proj.center.lon - anchorCenter.lon) * 111320 * Math.cos((anchorCenter.lat * Math.PI) / 180);
+        if (Math.hypot(dLat, dLon) > 650) {
+          setStatus('Auto-overlayets røde linje lå for langt fra den navngivne vej — beholdt vejopslaget.', false);
+          return;
         }
+      }
+      if (proj.segments?.length) {
+        for (const gpsPts of proj.segments.slice(0, 3)) {
+          if (gpsPts.length >= 2) {
+            const s = $('chk-snap-road')?.checked
+              ? await snapPointsToRoadOsrm([gpsPts[0], gpsPts[gpsPts.length - 1]], preferredRoad)
+              : gpsPts;
+            projectedSegs.push(s);
+          }
+        }
+      } else {
+        setCenter(proj.center.lat, proj.center.lon, 16);
+        setStatus('Centrerede kortet på fundet O45-spærring fra skilteplanen — klik langs vejen for at finjustere strækningen.');
+        return;
       }
     }
   }

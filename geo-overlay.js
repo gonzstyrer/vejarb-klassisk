@@ -342,7 +342,7 @@ function haversineMeters(a, b) {
 // into GPS polylines + refined closure center (ignoring legend/margin noise outside the map frame).
 export function projectClosureThroughTransform(
   tf,
-  { redVectors = [], redSegments = [], o45Candidates = [] } = {},
+  { redVectors = [], redSegments = [], o45Candidates = [], yellowSigns = [] } = {},
   { anchorCenter = null, maxDistFromAnchorM = 4000 } = {}
 ) {
   if (!tf) return null;
@@ -446,6 +446,16 @@ export function projectClosureThroughTransform(
         center: { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)) },
         segments: [bestPair.map((p) => [p.lat, p.lon])],
         source: 'o45-barriers',
+      };
+    }
+  }
+  if (geoO45.length === 1 && Array.isArray(yellowSigns) && yellowSigns.length >= 3) {
+    const c = (o45Candidates || []).find((x) => inMapFrame(x.nx, x.ny));
+    if (c && c.nx >= 0.18 && c.nx <= 0.80 && c.ny >= 0.18 && c.ny <= 0.80) {
+      return {
+        center: { lat: Number(geoO45[0].lat.toFixed(6)), lon: Number(geoO45[0].lon.toFixed(6)) },
+        segments: [],
+        source: 'o45-barrier',
       };
     }
   }

@@ -290,8 +290,17 @@ export const MAP_OCR_TILES = [
   { name: 'se', x: 0.46, y: 0.47, w: 0.5, h: 0.45 },
 ];
 
-// Diagonal rotation angles (deg) for reading tilted road labels when 0° map tiles yield < 3 streets
-export const MAP_OCR_DIAGONAL_ANGLES = [-22, 22, -65, 65];
+// Mild-contrast angled tile sweep (for light-gray Standardkort town maps where white-anchored stretch darkens building footprints)
+export const MAP_OCR_MILD_TILES = [
+  { name: 'nw', x: 0.08, y: 0.12, w: 0.46, h: 0.38 },
+  { name: 'ne', x: 0.46, y: 0.12, w: 0.46, h: 0.38 },
+  { name: 'sw', x: 0.08, y: 0.44, w: 0.46, h: 0.38 },
+  { name: 'se', x: 0.46, y: 0.44, w: 0.46, h: 0.38 },
+];
+export const MAP_OCR_MILD_ANGLES = [-20, 70];
+
+// Diagonal rotation angles (deg) for reading tilted road labels when 0° map tiles yield < 4 streets
+export const MAP_OCR_DIAGONAL_ANGLES = [-22, 22, -60, 60];
 export const MAP_OCR_CENTER_CROP = { x: 0.08, y: 0.1, w: 0.84, h: 0.76 };
 
 // Map a bbox center (rx, ry) on a rotated crop canvas back to normalized full-page (nx, ny)
@@ -474,31 +483,41 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
 
   let combined = [...titleParts, best.text].filter(Boolean).join('\n');
 
-  // Pass 4: Tiled high-contrast map OCR when standard passes found no coords and < 2 streets (rescues light-gray Standardkort labels)
+  // Pass 4: Tiled high-contrast + diagonal map OCR when standard passes found no coords/junctions/house-range
+  // (rescues light-gray Standardkort & angled rural road labels needed for cross-streets & auto-georeferencing)
   const prelim = parseDanishClosureText(combined);
   const ocrMapLabels = [];
-  if (!prelim.coords && (!prelim.primaryStreet || (prelim.streetCandidates.length < 2 && !prelim.postcode))) {
+  if (!prelim.coords && !prelim.houseNumberRange && !prelim.betweenStreets && !prelim.junctions.length && (prelim.streetCandidates.length < 3 || !prelim.postcode)) {
     const tileParts = [];
+    const uniqueSoFar = new Set();
+    const pushLabels = (lbs) => {
+      for (const lb of lbs || []) {
+        const k = lb.text.toLowerCase();
+        if (!uniqueSoFar.has(k)) {
+          uniqueSoFar.add(k);
+          ocrMapLabels.push(lb);
+        }
+      }
+    };
     for (const tile of MAP_OCR_TILES) {
       const tileCanvas = makeOcrCanvas(sourceCanvas, 0, tile, 1800, { whiteAnchored: true });
       const res = await runPass(tileCanvas, `Aflæser kortudsnit (${tile.name})`, '11', true);
       if (res.text) tileParts.push(res.text);
       if (res.blocks?.length) {
-        ocrMapLabels.push(...extractOcrMapLabelsFromBlocks(res.blocks, tile, tileCanvas.width, tileCanvas.height));
+        pushLabels(extractOcrMapLabelsFromBlocks(res.blocks, tile, tileCanvas.width, tileCanvas.height));
       }
     }
     if (tileParts.length) {
       combined = [combined, ...tileParts].filter(Boolean).join('\n');
     }
-    // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 3 unique street labels
-    const uniqueSoFar = new Set(ocrMapLabels.map((l) => l.text.toLowerCase()));
-    if (uniqueSoFar.size < 3) {
+    // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 4 unique street labels
+    if (uniqueSoFar.size < 4) {
       const crop = MAP_OCR_CENTER_CROP;
       const sx = Math.round(crop.x * sourceCanvas.width);
       const sy = Math.round(crop.y * sourceCanvas.height);
       const sw = Math.max(1, Math.round(crop.w * sourceCanvas.width));
       const sh = Math.max(1, Math.round(crop.h * sourceCanvas.height));
-      const sc = Math.min(0.75, 1900 / Math.max(sw, sh, 1));
+      const sc = Math.min(1.1, 2100 / Math.max(sw, sh, 1));
       const diag = Math.max(1, Math.round(Math.hypot(sw, sh) * sc));
       for (const deg of MAP_OCR_DIAGONAL_ANGLES) {
         const sub = document.createElement('canvas');
@@ -516,12 +535,40 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
         const res = await runPass(sub, `Aflæser skrå vejnavne (${deg}°)`, '11', true);
         if (res.text) combined = [combined, res.text].filter(Boolean).join('\n');
         const rotMeta = { diag, sc, deg, crop, pageW: sourceCanvas.width, pageH: sourceCanvas.height };
-        for (const lb of extractOcrMapLabelsFromBlocks(res.blocks || [], null, diag, diag, rotMeta)) {
-          const k = lb.text.toLowerCase();
-          if (!uniqueSoFar.has(k)) {
-            uniqueSoFar.add(k);
-            ocrMapLabels.push(lb);
+        pushLabels(extractOcrMapLabelsFromBlocks(res.blocks || [], null, diag, diag, rotMeta));
+      }
+    }
+    // Pass 4c: Mild-contrast angled 2x2 tiles when still < 4 street labels (rescues dense town maps with gray building footprints)
+    if (uniqueSoFar.size < 4) {
+      for (const deg of MAP_OCR_MILD_ANGLES) {
+        for (const tile of MAP_OCR_MILD_TILES) {
+          const sx = Math.round(tile.x * sourceCanvas.width);
+          const sy = Math.round(tile.y * sourceCanvas.height);
+          const sw = Math.max(1, Math.round(tile.w * sourceCanvas.width));
+          const sh = Math.max(1, Math.round(tile.h * sourceCanvas.height));
+          const sc = Math.min(2.0, 1800 / Math.max(sw, sh, 1));
+          const diag = Math.max(1, Math.round(Math.hypot(sw, sh) * sc));
+          const sub = document.createElement('canvas');
+          sub.width = diag;
+          sub.height = diag;
+          const sctx = sub.getContext('2d');
+          sctx.fillStyle = '#ffffff';
+          sctx.fillRect(0, 0, diag, diag);
+          sctx.translate(diag / 2, diag / 2);
+          sctx.rotate((deg * Math.PI) / 180);
+          sctx.drawImage(sourceCanvas, sx, sy, sw, sh, (-sw * sc) / 2, (-sh * sc) / 2, sw * sc, sh * sc);
+          const id = sctx.getImageData(0, 0, diag, diag);
+          const d = id.data;
+          for (let i = 0; i < d.length; i += 4) {
+            const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            const v = Math.max(0, Math.min(255, (lum - 128) * 1.6 + 128));
+            d[i] = d[i + 1] = d[i + 2] = v;
           }
+          sctx.putImageData(id, 0, 0);
+          const res = await runPass(sub, `Aflæser skrå bykort (${deg}° ${tile.name})`, '11', true);
+          if (res.text) combined = [combined, res.text].filter(Boolean).join('\n');
+          const rotMeta = { diag, sc, deg, crop: tile, pageW: sourceCanvas.width, pageH: sourceCanvas.height };
+          pushLabels(extractOcrMapLabelsFromBlocks(res.blocks || [], null, diag, diag, rotMeta));
         }
       }
     }

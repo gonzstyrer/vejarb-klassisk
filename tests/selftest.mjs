@@ -28,6 +28,8 @@ import {
   MAP_OCR_TILES,
   MAP_OCR_DIAGONAL_ANGLES,
   MAP_OCR_CENTER_CROP,
+  MAP_OCR_MILD_TILES,
+  MAP_OCR_MILD_ANGLES,
   applyWhiteAnchoredContrast,
   extractOcrMapLabelsFromBlocks,
 } from '../doc-extract.js';
@@ -185,15 +187,15 @@ async function runNodeTiledMapOcr(page, cacheKey = '') {
       }
     }
   }
-  // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 3 unique street labels
-  if (mapLabels.length < 3) {
+  // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 4 unique street labels
+  if (mapLabels.length < 4) {
     const { createCanvas } = napiCanvasMod;
     const crop = MAP_OCR_CENTER_CROP;
     const sx = Math.round(crop.x * canvas.width);
     const sy = Math.round(crop.y * canvas.height);
     const sw = Math.max(1, Math.round(crop.w * canvas.width));
     const sh = Math.max(1, Math.round(crop.h * canvas.height));
-    const sc = Math.min(0.75, 1900 / Math.max(sw, sh, 1));
+    const sc = Math.min(1.1, 2100 / Math.max(sw, sh, 1));
     const diag = Math.max(1, Math.round(Math.hypot(sw, sh) * sc));
     for (const deg of MAP_OCR_DIAGONAL_ANGLES) {
       const sub = createCanvas(diag, diag);
@@ -215,6 +217,46 @@ async function runNodeTiledMapOcr(page, cacheKey = '') {
         if (!seenLabel.has(k)) {
           seenLabel.add(k);
           mapLabels.push(lb);
+        }
+      }
+    }
+  }
+  // Pass 4c: Mild-contrast angled 2x2 tiles when still < 4 unique street labels (rescues town maps with gray buildings)
+  if (mapLabels.length < 4) {
+    const { createCanvas } = napiCanvasMod;
+    for (const deg of MAP_OCR_MILD_ANGLES) {
+      for (const tile of MAP_OCR_MILD_TILES) {
+        const sx = Math.round(tile.x * canvas.width);
+        const sy = Math.round(tile.y * canvas.height);
+        const sw = Math.max(1, Math.round(tile.w * canvas.width));
+        const sh = Math.max(1, Math.round(tile.h * canvas.height));
+        const sc = Math.min(2.0, 1800 / Math.max(sw, sh, 1));
+        const diag = Math.max(1, Math.round(Math.hypot(sw, sh) * sc));
+        const sub = createCanvas(diag, diag);
+        const sctx = sub.getContext('2d');
+        sctx.fillStyle = '#ffffff';
+        sctx.fillRect(0, 0, diag, diag);
+        sctx.translate(diag / 2, diag / 2);
+        sctx.rotate((deg * Math.PI) / 180);
+        sctx.drawImage(canvas, sx, sy, sw, sh, (-sw * sc) / 2, (-sh * sc) / 2, sw * sc, sh * sc);
+        const id = sctx.getImageData(0, 0, diag, diag);
+        const d = id.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          const v = Math.max(0, Math.min(255, (lum - 128) * 1.6 + 128));
+          d[i] = d[i + 1] = d[i + 2] = v;
+        }
+        sctx.putImageData(id, 0, 0);
+        const res = await tesseractWorker.recognize(sub.toBuffer('image/png'), {}, { blocks: true });
+        const txt = cleanOcrText(res?.data?.text || '');
+        if (txt) parts.push(txt);
+        const rotMeta = { diag, sc, deg, crop: tile, pageW: canvas.width, pageH: canvas.height };
+        for (const lb of extractOcrMapLabelsFromBlocks(res?.data?.blocks || [], null, diag, diag, rotMeta)) {
+          const k = lb.text.toLowerCase();
+          if (!seenLabel.has(k)) {
+            seenLabel.add(k);
+            mapLabels.push(lb);
+          }
         }
       }
     }
@@ -371,15 +413,22 @@ async function runSingleCase(rec, matchedFile) {
         } catch {}
       }
 
-      // Pass 4: Tiled high-contrast map OCR when standard OCR still found no coords and < 2 streets without postcode
-      if (USE_OCR && needsMapOcr) {
+      // Pass 4: Tiled high-contrast + diagonal map OCR when standard OCR still found no coords/junctions/house-range
+      // and < 3 streets without postcode (rescues rural cross-streets & town-map labels for auto-georeferencing)
+      if (USE_OCR && needsMapOcr && !geoPdf?.isGeoPdf) {
         const afterStd = parseDanishClosureText(
           [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n'),
           rec.fileName
         );
-        if (!afterStd.coords && (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 2 && !afterStd.postcode))) {
+        if (
+          !afterStd.coords &&
+          !afterStd.houseNumberRange &&
+          !afterStd.betweenStreets &&
+          !afterStd.junctions.length &&
+          (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 3 && !afterStd.postcode))
+        ) {
           try {
-            const tileKey = `ocr_tiles_v3|${path.basename(matchedFile)}|${stat.size}`;
+            const tileKey = `ocr_tiles_v4|${path.basename(matchedFile)}|${stat.size}`;
             const tileOcr = await runNodeTiledMapOcr(page, tileKey);
             if (tileOcr?.text) {
               ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
@@ -432,7 +481,7 @@ async function runSingleCase(rec, matchedFile) {
       const ensureCvForProjection = async () => {
         if (!cachedCv && page) {
           try {
-            const { canvas, ctx } = await renderPdfPageToCanvas(page, 1400);
+            const { canvas, ctx } = await renderPdfPageToCanvas(page, 2200);
             cachedCv = detectClosureFeaturesFromImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
             pred.pixelRedCount = cachedCv.redSegments.length;
             pred.o45Count = cachedCv.o45Candidates.length;
@@ -443,10 +492,11 @@ async function runSingleCase(rec, matchedFile) {
           redVectors,
           redSegments: cachedCv?.redSegments || [],
           o45Candidates: cachedCv?.o45Candidates || [],
+          yellowSigns: cachedCv?.yellowSigns || [],
         };
       };
 
-      const applyProjectedCv = async (proj, labelSuffix, { maxSnapDistM = 260 } = {}) => {
+      const applyProjectedCv = async (proj, labelSuffix, { maxSnapDistM = 260, requireSnapIfFar = false } = {}) => {
         if (!proj?.center) return false;
         const roadCands = [resolved.primaryStreet, ...(parsed.streetCandidates || [])].filter(Boolean);
         const snapped = roadCands.length
@@ -459,11 +509,17 @@ async function runSingleCase(rec, matchedFile) {
               ? [snapped.segment]
               : proj.segments || [];
           pred.method = `${pred.method || 'OSM'} + ${labelSuffix}-vejsnap`;
-        } else {
-          pred.center = proj.center;
-          if (proj.segments?.length) pred.autoSegments = proj.segments;
-          pred.method = `${pred.method || 'OSM'} + ${labelSuffix}`;
+          return true;
         }
+        // Guard: never let a coarse unsnapped Auto-overlay drag an explicitly named filename road > 650 m off-road!
+        if (requireSnapIfFar && resolved.center && parsed.fileNameHints?.streets?.length) {
+          const dLat = (proj.center.lat - resolved.center.lat) * 111320;
+          const dLon = (proj.center.lon - resolved.center.lon) * 111320 * Math.cos((resolved.center.lat * Math.PI) / 180);
+          if (Math.hypot(dLat, dLon) > 650) return false;
+        }
+        pred.center = proj.center;
+        if (proj.segments?.length) pred.autoSegments = proj.segments;
+        pred.method = `${pred.method || 'OSM'} + ${labelSuffix}`;
         return true;
       };
 
@@ -491,7 +547,9 @@ async function runSingleCase(rec, matchedFile) {
             if (autoTf.verifiedInliers >= 1 && resolved.confidence !== 'high') {
               const cvFeats = await ensureCvForProjection();
               const proj = projectClosureThroughTransform(autoTf, cvFeats, { anchorCenter: resolved.center });
-              await applyProjectedCv(proj, 'Auto-overlay CV');
+              // Coarse rural overlays (scale > 4 km) have ~250-400 m midpoint drift -> allow wider snap onto the plan's primary road
+              const snapDist = autoTf.scaleMPerUnit > 4000 ? 480 : 260;
+              await applyProjectedCv(proj, 'Auto-overlay CV', { maxSnapDistM: snapDist, requireSnapIfFar: true });
             }
           }
         } catch {}
