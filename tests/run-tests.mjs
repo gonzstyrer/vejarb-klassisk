@@ -229,6 +229,54 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
     { redSegments: [{ points: [[0.20, 0.45], [0.26, 0.52]] }] }
   );
   assert.equal(pBoosted.primaryStreet, 'Liljevej', 'Vejnavn lige ved den røde spærring skal løftes frem på unavngivne kort');
+
+  // Runde 2026-12-31: punktum-løse retningsforkortelser, 1-ords genitivveje, ikke-suffiks-veje med nr., UUID-rensning, by-hints og busomkørsler
+  const pNdr = parseDanishClosureText('Vejnavn: Vebbestrup, Ndr Truevej\nNdr Truevej 3-23 spærret', 'Ndr_Truevej_pdf_afspaerring.pdf');
+  assert.equal(pNdr.primaryStreet, 'Ndr Truevej', 'Punktum-løs retningsforkortelse "Ndr Truevej" må ikke klippes til "Truevej"');
+  assert.equal(pNdr.city, 'Vebbestrup', 'Skal udtrække bynavn fra "Vejnavn: <By>, <Vej>"');
+  assert.deepEqual(pNdr.houseNumberRange, { street: 'Ndr Truevej', from: '3', to: '23' });
+
+  const pGen = parseDanishClosureText('Krydsning af Nordens Alle ved nr. 65 langs Agdrupvej.', 'Oversigtsplan_-_Nordens_Alle.pdf');
+  assert.equal(pGen.primaryStreet, 'Nordens Alle', '1-ords genitivvej som "Nordens Alle" skal genkendes i filnavn og tekst');
+  assert.equal(pGen.city, '', 'Dokumentord som "Oversigtsplan" må ikke blive bynavn');
+  assert.deepEqual(pGen.singleHouseNumber, { street: 'Nordens Alle', number: '65' });
+
+  const pUuid = parseDanishClosureText(
+    'Omkørsel Høje Støvring 100 m100 m #1 1 : 5000\nDer opsættes en midlertidig busholdeplads på Høje Støvring ud for nr. 3.',
+    '1cc4d760-7bab-4abb-9be3-3d356be428f2.pdf'
+  );
+  assert.equal(pUuid.city, '', 'UUID-filnavn må aldrig lække hex-stykker som bynavn');
+  assert.equal(pUuid.betweenPlaces, null, 'Sammensat stednavn som "Høje Støvring" må ikke splittes til to byer');
+  assert.deepEqual(pUuid.singleHouseNumber, { street: 'Høje Støvring', number: '3' });
+
+  const pTown = parseDanishClosureText('Skindbjergvej, Gammel Skørping\nMålforhold 1:20000', 'Skilteplan_Skindbjergvej.pdf');
+  assert.equal(pTown.primaryStreet, 'Skindbjergvej');
+  assert.equal(pTown.city, 'Gammel Skørping', 'Skal udtrække 2-ords bynavn efter "<Vej>, <By>"');
+
+  const pAuthor = parseDanishClosureText(
+    'Midlertidig skilteplan for Hylholtvej, Dronninglund\nUdskrevet af: Mikkel Rosenlund Brogaard\nesvej / psbæknoltvej',
+    'Midlertidig_skilteplan_for_Hylholtvej_-_Dronninglund.pdf'
+  );
+  assert.equal(pAuthor.city, 'Dronninglund', '"Midlertidig" må ikke blive bynavn; Dronninglund skal vælges');
+  assert.ok(!pAuthor.streetCandidates.includes('Rosenlund'), '"Udskrevet af:"-forfatterlinje må ikke give falske vejnavne');
+  assert.equal(pAuthor.junctions.length, 0, 'Små-bogstavs OCR-fragmenter må ikke oprettes som vejkryds');
+
+  const pBus = parseDanishClosureText(
+    'Omkørsel: Oue Vive 200 m200 m #1 1 : 15000\nRute 958X betjener ikke følgende stoppesteder:\nBarsbøl. Bussen kører ad Hedegårdsvej, Vråvej og 30. september\nRostrupvej. Vi beklager ulejligheden.',
+    'oue.pdf'
+  );
+  assert.deepEqual(pBus.betweenPlaces, ['Oue', 'Vive']);
+  assert.equal(pBus.unservedStop, 'Barsbøl');
+  assert.ok(pBus.detourStreets.includes('Hedegårdsvej') && pBus.detourStreets.includes('Vråvej') && pBus.detourStreets.includes('Rostrupvej'));
+  assert.equal(pBus.primaryStreet, '', 'Når alle veje i teksten er omkørselsveje, må omkørselsvejen ikke sættes som spærret primærvej');
+
+  const pVals = parseDanishClosureText(
+    'Omkørsel Valsgaard-Hobro 500 m500 m #1 1 : 25000\n1.10 til og med 6.10 Omkørsel mellem kl. 7.00 og 16.00',
+    'Omkoersel_Valsgaard-Oester_Doense.pdf'
+  );
+  assert.deepEqual(pVals.betweenPlaces, ['Valsgaard', 'Hobro']);
+  assert.equal(pVals.singleHouseNumber, null, 'Dato (1.10) og målestok (#1) må aldrig fejlfortolkes som husnummer');
+  assert.ok(!pVals.streetCandidates.includes('Valsgaard-Hobro'), 'Bindestreget by-til-by-strækning som Valsgaard-Hobro er ikke et vejnavn');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {

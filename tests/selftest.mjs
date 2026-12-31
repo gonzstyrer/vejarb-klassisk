@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   parseDanishClosureText,
+  countRealStreets,
   boostStreetsNearCvClosure,
   resolveClosureWithOpenGeo,
   findAnchorPairsFromPdfLabels,
@@ -429,7 +430,7 @@ async function runSingleCase(rec, matchedFile) {
           !afterStd.houseNumberRange &&
           !afterStd.betweenStreets &&
           !afterStd.junctions.length &&
-          (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 3 && !hasConfirmedPc))
+          (!afterStd.primaryStreet || (countRealStreets(afterStd) < 3 && !hasConfirmedPc))
         ) {
           try {
             const tileKey = `ocr_tiles_v4|${path.basename(matchedFile)}|${stat.size}`;
@@ -610,11 +611,13 @@ async function main() {
 
   const { cases, planFiles } = loadBenchmarkCases();
   let selected = cases;
-  if (SPLIT === 'dev' || SPLIT === 'holdout') {
+  if (SPLIT && SPLIT !== 'all') {
     const splitPath = path.join(BENCH_DIR, 'split.json');
     if (!fs.existsSync(splitPath)) throw new Error('benchmark/split.json mangler — opret split først.');
     const sp = JSON.parse(fs.readFileSync(splitPath, 'utf8'));
-    const allowed = new Set(SPLIT === 'dev' ? sp.devIds : sp.holdoutIds);
+    const ids = sp[`${SPLIT}Ids`] || (SPLIT === 'dev' ? sp.devIds : SPLIT === 'holdout' ? sp.holdoutIds : null);
+    if (!Array.isArray(ids)) throw new Error(`Ukendt split "${SPLIT}" i benchmark/split.json.`);
+    const allowed = new Set(ids);
     selected = selected.filter((c) => allowed.has(c.id));
   }
   if (FILTER) {

@@ -1,6 +1,6 @@
 // PDF-tekst med layout/titelblok, GeoPDF-detektion og lokal dansk OCR (Tesseract.js) — 100 % uden AI
 
-import { utm32ToLatLon, parseDanishClosureText } from './dk-parser.js';
+import { utm32ToLatLon, parseDanishClosureText, countRealStreets } from './dk-parser.js';
 
 const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 
@@ -488,7 +488,7 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
   const prelim = parseDanishClosureText(combined);
   const hasConfirmedPc = Boolean(prelim.postcode && prelim.postcodes?.[0]?.city);
   const ocrMapLabels = [];
-  if (!prelim.coords && !prelim.houseNumberRange && !prelim.betweenStreets && !prelim.junctions.length && (prelim.streetCandidates.length < 3 || !hasConfirmedPc)) {
+  if (!prelim.coords && !prelim.houseNumberRange && !prelim.betweenStreets && !prelim.junctions.length && (countRealStreets(prelim) < 3 || !hasConfirmedPc)) {
     const tileParts = [];
     const uniqueSoFar = new Set();
     const pushLabels = (lbs) => {

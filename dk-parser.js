@@ -181,8 +181,9 @@ export function extractMentionedDistanceMeters(text) {
 const ROAD_SUFFIXES =
   '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|vangen|vang|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade|gr[øo]ningen)';
 
-// Standalone road-type second words in Danish directional two-word street names (e.g. "Sønder Alle", "Nørre Allé", "Store Torv", "Gl. Landevej", "Sdr. Ringvej")
-const DIR_PREFIXES = '(?:Gl\\.|Gammel|Ny|Nye|Nørre|Nordre|Ndr\\.|Sønder|Søndre|Sdr\\.|Øster|Østre|Vester|Vestre|Store|Lille|Sankt|Sct\\.|Skt\\.)';
+// Standalone road-type second words in Danish directional two-word street names (e.g. "Sønder Alle", "Nørre Allé", "Store Torv", "Gl. Landevej", "Ndr Truevej", "Sdr. Ringvej")
+const DIR_PREFIXES =
+  '(?:Gl(?:\\.|(?=\\s))|Gammel|Ny|Nye|Nørre|Nordre|Ndr(?:\\.|(?=\\s))|Sønder|Søndre|Sdr(?:\\.|(?=\\s))|Øster|Østre|Vester|Vestre|Store|Lille|Sankt|Sct(?:\\.|(?=\\s))|Skt(?:\\.|(?=\\s)))';
 const STANDALONE_ROAD_TYPES =
   '(?:all[eé]en|all[eé]|boulevard|gade|gaden|landevej|ringvej|omfartsvej|hovedgade|str[æa]de|torvet|torv|pladsen|plads|parken|park|vej|vejen|vang|vangen|v[æa]nge|v[æa]nget|bro|kaj)';
 
@@ -231,11 +232,37 @@ const DANISH_WEAK_SUFFIX_TOWNS = new Set([
   'brønshøj',
 ]);
 
-// Case-sensitive Danish multi-word person/title streets (e.g. "Johs. Nielsens Vej", "Dr. Ingrids Vej", "Julius Poulsens Vej", "H. C. Andersens Boulevard")
+// Case-sensitive Danish multi-word person/title and genitive streets (e.g. "Johs. Nielsens Vej", "Dr. Ingrids Vej", "Nordens Alle", "Kongens Gade")
 const MULTI_WORD_ROAD_RE = new RegExp(
-  `${DK_WB_START}((?:(?:[A-ZÆØÅ][a-zæøå]{0,5}\\.\\s+){1,2}|[A-ZÆØÅ][a-zæøå]{2,16}\\s+)[A-ZÆØÅ][a-zæøå]{2,18}s\\s+(?:Vej|Gade|All[eé]|Boulevard|Plads|Torv|Park|Bakke|Str[æa]de|Vænge|Toft))${DK_WB_END}`,
+  `${DK_WB_START}((?:(?:[A-ZÆØÅ][a-zæøå]{0,5}\\.\\s+){1,2}|[A-ZÆØÅ][a-zæøå]{2,16}\\s+)?[A-ZÆØÅ][a-zæøå]{2,18}s\\s+(?:Vej|Vejen|Gade|Gaden|All[eé]|All[eé]en|Boulevard|Plads|Torv|Park|Bakke|Str[æa]de|Vænge|Toft))${DK_WB_END}`,
   'g'
 );
+
+const GENITIVE_STOP_FIRST = new Set([
+  'deres',
+  'vores',
+  'hans',
+  'hendes',
+  'dets',
+  'dens',
+  'byens',
+  'landets',
+  'kommunens',
+  'statens',
+  'arbejdets',
+  'bussens',
+  'rutens',
+  'planens',
+  'etapens',
+  'områdets',
+  'skolens',
+  'vejens',
+  'gadens',
+  'pladsens',
+  'dagens',
+  'årets',
+  'ugens',
+]);
 
 const STRICT_ROAD_SUFFIX_RE = /(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|toften|stien|boulevard|str[æa]de|gyde)$/i;
 
@@ -286,14 +313,33 @@ function normalizeStreetToken(s) {
 }
 
 function isLikelyNoiseStreet(name) {
-  const clean = normalizeStreetToken(name).toLowerCase().replace(/\s+/g, '');
+  const norm = normalizeStreetToken(name);
+  const clean = norm.toLowerCase().replace(/\s+/g, '');
   if (clean.length < 4) return true;
   if (NOISE_STREET_WORDS.has(clean) || clean.includes('geodanmark')) return true;
   if (/^(?:skilteplan|afmærkning|spærring|omkørsel|arbejdsområde|vejarbejde|etape|bilag|tegning)/i.test(clean)) {
     return true;
   }
-  // Reject non-proper lowercase matches when scanning case-insensitively
+  // Reject 2-word generic possessive phrases like "Byens Gade", "Kommunens Vej"
+  const spaceParts = norm.split(/\s+/);
+  if (spaceParts.length === 2 && GENITIVE_STOP_FIRST.has(spaceParts[0].toLowerCase())) {
+    return true;
+  }
+  // Reject hyphenated town-to-town ranges whose second part is a known Danish town ending in a weak suffix (e.g. "Valsgaard-Hobro")
+  const hyphenParts = norm.split('-').map((p) => p.trim()).filter(Boolean);
+  if (hyphenParts.length >= 2) {
+    const lastSeg = hyphenParts[hyphenParts.length - 1].toLowerCase();
+    if (DANISH_WEAK_SUFFIX_TOWNS.has(lastSeg) && !STRICT_ROAD_SUFFIX_RE.test(lastSeg)) {
+      return true;
+    }
+  }
   return false;
+}
+
+// Count real non-town street candidates (excludes demoted weak-suffix towns like "Dronninglund"/"Hobro" when gating tiled OCR)
+export function countRealStreets(parsed) {
+  const list = Array.isArray(parsed?.streetCandidates) ? parsed.streetCandidates : [];
+  return list.filter((s) => !DANISH_WEAK_SUFFIX_TOWNS.has(String(s || '').toLowerCase()) || STRICT_ROAD_SUFFIX_RE.test(s)).length;
 }
 
 // Repair common Tesseract Danish OCR corruptions of trailing "-vej" ("ve;", "ve)", "ve:", "ve]")
@@ -308,7 +354,7 @@ function stripContractorLines(text) {
   const lines = String(text || '').split(/\r?\n/);
   const kept = [];
   const contractorRe =
-    /\b(?:udført af|entreprenør|rådgiver|bygherre|cvr|tlf\.?|telefon|mobil|e-?mail|mail\.?:|www\.|kontaktperson|vores reference|jeres reference|park og trafik|vej og park|teknik og miljø|saferoad|ncc|arkil|munck|colas|peab|ramboell|rambøll|cowi|niras|sweco|a\/s|aps)\b/i;
+    /\b(?:udført af|udskrevet af|tegnet af|oprettet af|godkendt af|udarbejdet af|lavet af|entreprenør|rådgiver|bygherre|cvr|tlf\.?|telefon|mobil|e-?mail|mail\.?:|www\.|kontaktperson|vores reference|jeres reference|park og trafik|vej og park|teknik og miljø|saferoad|ncc|arkil|munck|colas|peab|ramboell|rambøll|cowi|niras|sweco|a\/s|aps)\b/i;
   for (const line of lines) {
     if (contractorRe.test(line)) continue;
     kept.push(line);
@@ -361,6 +407,8 @@ function extractFileNameHints(fileName) {
   const base = String(fileName || '')
     .replace(/\s*\(\+\d+\s*kort\)\s*/gi, ' ')
     .replace(/\.[^.]+$/, '')
+    // Strip UUIDs (e.g. "1cc4d760-7bab-4abb-9be3-3d356be428f2") so hex chunks never leak as city/place hints!
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, ' ')
     .replace(/[_]+/g, ' ')
     .replace(/\(\d+\)/g, ' ')
     .replace(/\s+/g, ' ')
@@ -376,17 +424,21 @@ function extractFileNameHints(fileName) {
     if (DANISH_WEAK_SUFFIX_TOWNS.has(candidate.toLowerCase())) continue;
     if (!isLikelyNoiseStreet(candidate)) streets.push(candidate);
   }
+  for (const m of titleized.matchAll(MULTI_WORD_ROAD_RE)) {
+    const candidate = normalizeStreetToken(m[1]);
+    if (!isLikelyNoiseStreet(candidate)) streets.push(candidate);
+  }
   // Extract non-street place words from filename (e.g. "Hadsund", "Hobro", "Gatten", "Fjerritslev", "Aabybro")
   const fnStop =
-    /^(?:skilteplan|afmærkning|afmaerkning|afmærkningsplan|omkørsel|omkoersel|omkørselsplan|tilladelse|spærring|spaerring|spærret|spaerret|etape|del|bilag|tegning|oversigt|trafikudmelding|rev|indsat|billede|kort|cykelløb|by|night|samt|grønt|groent|område|omraade|mellem|fra|til|og|af|ved|i|på|med|busruter|afspærring|afspaerring|pdf|png|jpg)$/i;
+    /^(?:skilteplan|afmærkning|afmaerkning|afmærkningsplan|omkørsel|omkoersel|omkørselsplan|busomkørsel|busomkoersel|tilladelse|spærring|spaerring|spærret|spaerret|etape|etapeplan|del|bilag|tegning|oversigt|oversigtsplan|situationsplan|midlertidig|midlertidigt|vejprojekt|trafikudmelding|rev|indsat|billede|kort|cykelløb|by|night|samt|grønt|groent|område|omraade|mellem|fra|til|og|af|ved|for|vedr|i|på|med|nord|syd|øst|oest|vest|busruter|afspærring|afspaerring|pdf|png|jpg)$/i;
   const streetWordSet = new Set(
     streets.flatMap((s) => s.toLowerCase().split(/\s+/).filter(Boolean))
   );
-  const dirOrRoadWordRe = new RegExp(`^(?:${DIR_PREFIXES}|${STANDALONE_ROAD_TYPES})$`, 'i');
+  const dirOrRoadWordRe = new RegExp(`^(?:gl\\.?|ndr\\.?|sdr\\.?|sct\\.?|skt\\.?|gammel|ny|nye|nørre|nordre|sønder|søndre|øster|østre|vester|vestre|store|lille|sankt|${STANDALONE_ROAD_TYPES})$`, 'i');
   const placeWords = [];
   for (const tok of titleized.split(/[\s,\-/–]+/)) {
     const clean = tok.replace(/^[^A-Za-zÆØÅæøå]+|[^A-Za-zÆØÅæøå]+$/g, '');
-    if (clean.length < 4 || /^\d+$/.test(clean)) continue;
+    if (clean.length < 4 || /\d/.test(clean)) continue;
     if (fnStop.test(clean)) continue;
     if (streetWordSet.has(clean.toLowerCase()) || STRICT_ROAD_SUFFIX_RE.test(clean) || dirOrRoadWordRe.test(clean)) continue;
     placeWords.push(clean);
@@ -417,11 +469,21 @@ export function parseDanishClosureText(rawText, fileName = '') {
   const municipality = muniMatch ? `${normalizeStreetToken(muniMatch[1])} Kommune` : '';
 
   const detourStreets = [];
-  const detourRe = /(?:omkørsel|omkørselsrute|omkøres|omlægges)\s+(?:via|ad|over|gennem)\s+([^\n.;]+)/gi;
-  for (const dm of filtered.matchAll(detourRe)) {
-    for (const sm of dm[1].matchAll(STREET_WORD_RE)) {
-      const st = normalizeStreetToken(sm[1]);
-      if (!isLikelyNoiseStreet(st)) detourStreets.push(st);
+  const detourPatterns = [
+    /(?:omkørsel|omkørselsrute|omkøres|omlægges)\s+(?:via|ad|over|gennem)\s+([^\n.;]+)/gi,
+    /(?:bussen|busserne|trafikken|rute\s+\w+(?:\s+og\s+rute\s+\w+)?)\s+kører\s+(?:ad|via|over|gennem)\s+((?:(?!\n\n|;|(?<!\d)\.).){3,150})/gis,
+    /omkørsel\s+ad\s*:\s*([^\n.;]+)/gi,
+  ];
+  for (const detourRe of detourPatterns) {
+    for (const dm of filtered.matchAll(detourRe)) {
+      for (const sm of dm[1].matchAll(STREET_WORD_RE)) {
+        const st = normalizeStreetToken(sm[1]);
+        if (!isLikelyNoiseStreet(st)) detourStreets.push(st);
+      }
+      for (const sm of dm[1].matchAll(MULTI_WORD_ROAD_RE)) {
+        const st = normalizeStreetToken(sm[1]);
+        if (!isLikelyNoiseStreet(st)) detourStreets.push(st);
+      }
     }
   }
   const detourSet = new Set(detourStreets.map((s) => s.toLowerCase()));
@@ -457,14 +519,32 @@ export function parseDanishClosureText(rawText, fileName = '') {
 
   let singleHouseNumber = null;
   if (!houseNumberRange) {
-    // Reject distance/scale tokens like "100 m", "100 m100 m", "500m", "2 km"
-    const singleRe = new RegExp(`(${STREET_WORD_RE.source})\\s+(?:nr\\.?\\s*)?(\\d{1,3}[A-Za-z]?)(?!\\d)(?!\\s*(?:km|m(?:\\b|\\d)|meter|%|kr))`, 'i');
+    // Same-line only ([ \t]+) and reject dates (1.10, 5/10), scale ratios (1:25000), "#1", and distances (100 m, 2 km)
+    const singleRe = new RegExp(
+      `(${STREET_WORD_RE.source})[ \\t]+(?:nr\\.?[ \\t]*)?(?!#)(\\d{1,3}[A-Za-z]?)(?!\\d)(?!\\s*(?:\\.\\d|\\/\\d|:|km|m(?:\\b|\\d)|meter|%|kr))`,
+      'i'
+    );
     const ms = filtered.match(singleRe);
     if (ms && !isLikelyNoiseStreet(ms[1])) {
       singleHouseNumber = {
         street: normalizeStreetToken(ms[1]),
         number: ms[3].toUpperCase(),
       };
+    }
+  }
+  // Fallback for Danish streets without standard road suffixes (e.g. "på Høje Støvring ud for nr. 3", "af Nordens Alle ved nr. 65")
+  if (!houseNumberRange && !singleHouseNumber) {
+    const explicitNrRe =
+      /(?:^|[^\wÆØÅæøå])(?:på|ved|i|af|langs)\s+([A-ZÆØÅ][a-zæøåéüö]+(?:[ \t]+[A-ZÆØÅ][a-zæøåéüö]+){0,2})[ \t]+(?:ud[ \t]+for[ \t]+|ved[ \t]+|over[ \t]+for[ \t]+)?nr\.?[ \t]*(\d{1,3}[A-Za-z]?)(?!\d)(?![./]\d)/g;
+    const stopPlace =
+      /^(?:etape|del|bilag|rute|linje|skilt|stop|plan|kort|side|uge|vej|gade|punkt|område|strækning|kryds|nummer|nr|fase|zone|post|bom|tavle)$/i;
+    for (const em of filtered.matchAll(explicitNrRe)) {
+      const candSt = normalizeStreetToken(em[1]);
+      const words = candSt.split(/\s+/);
+      if (candSt.length >= 4 && !words.some((w) => stopPlace.test(w)) && !isLikelyNoiseStreet(candSt)) {
+        singleHouseNumber = { street: candSt, number: em[2].toUpperCase() };
+        break;
+      }
     }
   }
 
@@ -491,8 +571,12 @@ export function parseDanishClosureText(rawText, fileName = '') {
     'gi'
   );
   for (const jm of filtered.matchAll(juncRe)) {
-    const a = normalizeStreetToken(jm[1]);
-    const b = normalizeStreetToken(jm[3]);
+    const rawA = String(jm[1] || '').trim();
+    const rawB = String(jm[3] || '').trim();
+    // Skip lowercase-initial OCR fragments (e.g. "esvej / psbæknoltvej")
+    if (!/^[A-ZÆØÅ]/.test(rawA) || !/^[A-ZÆØÅ]/.test(rawB)) continue;
+    const a = normalizeStreetToken(rawA);
+    const b = normalizeStreetToken(rawB);
     if (isLikelyNoiseStreet(a) || isLikelyNoiseStreet(b)) continue;
     if (a.toLowerCase() === b.toLowerCase()) continue;
     if (
@@ -511,8 +595,11 @@ export function parseDanishClosureText(rawText, fileName = '') {
     'gi'
   );
   for (const cm of filtered.matchAll(cadSlashRe)) {
-    const a = normalizeStreetToken(cm[1] || cm[5] || '');
-    const b = normalizeStreetToken(cm[3] || cm[7] || '');
+    const rawA = String(cm[1] || cm[5] || '').trim();
+    const rawB = String(cm[3] || cm[7] || '').trim();
+    if (!/^[A-ZÆØÅ]/.test(rawA) || !/^[A-ZÆØÅ]/.test(rawB)) continue;
+    const a = normalizeStreetToken(rawA);
+    const b = normalizeStreetToken(rawB);
     if (!a || !b || isLikelyNoiseStreet(a) || isLikelyNoiseStreet(b)) continue;
     if (a.toLowerCase() === b.toLowerCase()) continue;
     if (!junctions.some(([x, y]) => (x.toLowerCase() === a.toLowerCase() && y.toLowerCase() === b.toLowerCase()) || (x.toLowerCase() === b.toLowerCase() && y.toLowerCase() === a.toLowerCase()))) {
@@ -554,10 +641,25 @@ export function parseDanishClosureText(rawText, fileName = '') {
   if (betweenStreets?.mainStreet) addStreet(betweenStreets.mainStreet, 8);
   for (const s of fnHints.streets) addStreet(s, 9);
 
-  const labelRe = /(?:spærret\s+vej|adresse|vejnavn|vej|strækning|sted|projekt|emne\s*:|omkørsel\s*[-–:])\s*([^\n]+)/gi;
+  const labeledStreets = [];
+  const labelRe =
+    /(?<![A-Za-zÆØÅæøå])(?:spærret\s+vej|adresse|vejnavn|vej\s*:|strækning|sted\s*:|projekt\s*:|emne\s*:|omkørsel\s*[-–:])[ \t]*([^\n]+)/gi;
   for (const lm of filtered.matchAll(labelRe)) {
     for (const sm of lm[1].matchAll(STREET_WORD_RE)) {
-      addStreet(sm[1], 5);
+      const rawTok = String(sm[1] || '').trim();
+      if (!/^[A-ZÆØÅ]/.test(rawTok)) continue;
+      const st = normalizeStreetToken(rawTok);
+      if (!isLikelyNoiseStreet(st)) {
+        addStreet(st, 5);
+        labeledStreets.push(st);
+      }
+    }
+    for (const sm of lm[1].matchAll(MULTI_WORD_ROAD_RE)) {
+      const st = normalizeStreetToken(sm[1]);
+      if (!isLikelyNoiseStreet(st)) {
+        addStreet(st, 5);
+        labeledStreets.push(st);
+      }
     }
   }
 
@@ -586,31 +688,102 @@ export function parseDanishClosureText(rawText, fileName = '') {
     }
   }
 
+  // Extract explicit town/village hints paired with a street name:
+  // A) "Vejnavn: Vebbestrup, Ndr Truevej"  B) "Skindbjergvej, Gammel Skørping" / "Blåsigvej Øst, Hjørring"
+  let textCityHint = '';
+  const cityStopRe =
+    /^(?:danmark|kommune|region|dato|målforhold|målestok|etape|del|bilag|uge|kl|nr|fra|til|og|eller|men|som|der|ved|på|i|med|for|af|uden|efter|før|mens|spærret|spærring|omkørsel|arbejdsområde|gennemkørsel|beboerkørsel|bussen|busserne|rute|skilteplan|afmærkning|tidspunkt|udskrevet|indeholder)$/i;
+  const isValidCityHint = (cand) => {
+    const c = normalizeStreetToken(cand);
+    if (c.length < 3 || /\d/.test(c)) return false;
+    const parts = c.split(/\s+/);
+    if (parts.length > 2) return false;
+    if (parts.some((w) => cityStopRe.test(w) || STRICT_ROAD_SUFFIX_RE.test(w))) return false;
+    return true;
+  };
+  const mTownBeforeStreet = filtered.match(
+    new RegExp(
+      `(?:vejnavn|adresse|sted|lokation)\\s*:\\s*([A-ZÆØÅ][a-zæøåéüö]{2,20}(?:[ \\t]+[A-ZÆØÅ][a-zæøåéüö]{2,20})?)[ \\t]*,[ \\t]*(?:${STREET_WORD_RE.source})`,
+      'i'
+    )
+  );
+  if (mTownBeforeStreet && /^[A-ZÆØÅ]/.test(mTownBeforeStreet[1]) && isValidCityHint(mTownBeforeStreet[1])) {
+    textCityHint = normalizeStreetToken(mTownBeforeStreet[1]);
+  }
+  if (!textCityHint) {
+    const streetCommaTownRe = new RegExp(
+      `(${STREET_WORD_RE.source})(?:[ \\t]+(?:Nord|Syd|Øst|Vest))?[ \\t]*,[ \\t]*([A-ZÆØÅ][a-zæøåéüö]{2,20}(?:[ \\t]+[A-ZÆØÅ][a-zæøåéüö]{2,20})?)(?=[ \\t]*(?:\\n|$|[.,;(]|Tidspunkt|Udskrevet|Mål|Dato|Indeholder))`,
+      'g'
+    );
+    for (const cm of filtered.matchAll(streetCommaTownRe)) {
+      if (!isLikelyNoiseStreet(cm[1]) && isValidCityHint(cm[3])) {
+        textCityHint = normalizeStreetToken(cm[3]);
+        break;
+      }
+    }
+  }
+
+  // Extract explicit unserved bus-stop place name (e.g. "betjener ikke følgende stoppesteder: Barsbøl.")
+  let unservedStop = '';
+  const mUnserved = filtered.match(
+    /(?:betjener|anløber|stopper)\s+ikke\s+(?:ved\s+)?(?:følgende\s+)?(?:stoppesteder?|holdepladser?)\s*:\s*\n?[ \t]*([A-ZÆØÅ][A-Za-zÆØÅæøåéüö\-]+(?:[ \t]+[A-ZÆØÅ][a-zæøåéüö]+)?)(?=[.,;\n]|$)/i
+  );
+  if (mUnserved) {
+    const cand = normalizeStreetToken(mUnserved[1]);
+    if (cand.length >= 3 && !STRICT_ROAD_SUFFIX_RE.test(cand) && !isLikelyNoiseStreet(cand)) {
+      unservedStop = cand;
+    }
+  }
+
+  // Extract explicit town-to-town detour header (e.g. "Omkørsel: Oue Vive", "Omkørsel Valsgaard-Hobro")
+  let betweenPlaces = null;
+  const placeRangeStopRe =
+    /^(?:mellem|via|ad|over|gennem|fra|til|og|for|ved|kl|rute|bussen|busserne|etape|del|bilag|uge|plan|kort|dato|mulighed|skilt|skilte|ruter|busruter|høje|store|lille|nørre|sønder|øster|vester|gammel|gamle|ny|nye|gl|ndr|sdr|nedre|øvre|skarp|midlertidig|spærring|afspærring|arbejde|vejarbejde)$/i;
+  const mBetweenPlaces = filtered.match(
+    /(?:^|\n)[ \t]*omkørsel[ \t]*[:\-–]?[ \t]+([A-ZÆØÅ][a-zæøåéüö]{2,20})(?:[ \t]*[-–—][ \t]*|[ \t]+(?:til|og)[ \t]+|[ \t]+)([A-ZÆØÅ][a-zæøåéüö]{2,20})(?=[ \t]*(?:\d|\n|$|[,.;(]))/i
+  );
+  if (mBetweenPlaces && /^[A-ZÆØÅ]/.test(mBetweenPlaces[1]) && /^[A-ZÆØÅ]/.test(mBetweenPlaces[2])) {
+    const pA = normalizeStreetToken(mBetweenPlaces[1]);
+    const pB = normalizeStreetToken(mBetweenPlaces[2]);
+    if (
+      pA.toLowerCase() !== pB.toLowerCase() &&
+      !placeRangeStopRe.test(pA) &&
+      !placeRangeStopRe.test(pB) &&
+      !STRICT_ROAD_SUFFIX_RE.test(pA) &&
+      !STRICT_ROAD_SUFFIX_RE.test(pB)
+    ) {
+      betweenPlaces = [pA, pB];
+    }
+  }
+
   const streetCandidates = [...counts.values()]
     .sort((a, b) => b.score - a.score)
     .map((x) => x.name);
 
   const dates = [...new Set((original.match(/\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/g) || []).slice(0, 6))];
 
+  const nonDetourCandidate = streetCandidates.find((s) => !detourSet.has(s.toLowerCase())) || '';
   const primaryStreet =
     houseNumberRange?.street ||
     betweenStreets?.mainStreet ||
     fnHints.streets[0] ||
     singleHouseNumber?.street ||
-    streetCandidates.find((s) => !detourSet.has(s.toLowerCase())) ||
-    streetCandidates[0] ||
-    '';
+    nonDetourCandidate ||
+    (betweenPlaces || unservedStop ? '' : streetCandidates[0] || '');
 
   return {
     primaryStreet,
     streetCandidates: streetCandidates.slice(0, 12),
+    labeledStreets: [...new Set(labeledStreets)],
     postcodes,
     postcode: postcodes[0]?.postcode || '',
-    city: postcodes[0]?.city || fnCityHint || '',
+    city: postcodes[0]?.city || fnCityHint || textCityHint || '',
     municipality,
     houseNumberRange,
     singleHouseNumber,
     betweenStreets,
+    betweenPlaces,
+    unservedStop,
     junctions: junctions.slice(0, 6),
     detourStreets: [...new Set(detourStreets)],
     distanceMeters,
@@ -910,17 +1083,18 @@ function danishSpellingVariants(s) {
     if (/allé(en)?$/i.test(orig)) add(orig.replace(/allé(en)?$/i, 'alle$1'));
     else add(orig.replace(/alle(en)?$/i, 'allé$1'));
   }
-  // Common Danish street-name abbreviations & directional adjective inflections
-  if (/^Dr\.\s+/i.test(orig)) add(orig.replace(/^Dr\.\s+/i, 'Dronning '));
-  if (/^Gl\.\s+/i.test(orig)) add(orig.replace(/^Gl\.\s+/i, 'Gammel '));
-  if (/^S[ck]t\.\s+/i.test(orig)) add(orig.replace(/^S[ck]t\.\s+/i, 'Sankt '));
-  if (/^Sdr\.\s+/i.test(orig)) {
-    add(orig.replace(/^Sdr\.\s+/i, 'Søndre '));
-    add(orig.replace(/^Sdr\.\s+/i, 'Sønder '));
+  // Common Danish street-name abbreviations & directional adjective inflections (with or without dot)
+  if (/^Dr\.?\s+/i.test(orig)) add(orig.replace(/^Dr\.?\s+/i, 'Dronning '));
+  if (/^Gl\.?\s+/i.test(orig)) add(orig.replace(/^Gl\.?\s+/i, 'Gammel '));
+  if (/^Gammel\s+/i.test(orig)) add(orig.replace(/^Gammel\s+/i, 'Gl. '));
+  if (/^S[ck]t\.?\s+/i.test(orig)) add(orig.replace(/^S[ck]t\.?\s+/i, 'Sankt '));
+  if (/^Sdr\.?\s+/i.test(orig)) {
+    add(orig.replace(/^Sdr\.?\s+/i, 'Søndre '));
+    add(orig.replace(/^Sdr\.?\s+/i, 'Sønder '));
   }
-  if (/^Ndr\.\s+/i.test(orig)) {
-    add(orig.replace(/^Ndr\.\s+/i, 'Nordre '));
-    add(orig.replace(/^Ndr\.\s+/i, 'Nørre '));
+  if (/^Ndr\.?\s+/i.test(orig)) {
+    add(orig.replace(/^Ndr\.?\s+/i, 'Nordre '));
+    add(orig.replace(/^Ndr\.?\s+/i, 'Nørre '));
   }
   if (/^Sønder\s+/i.test(orig)) add(orig.replace(/^Sønder\s+/i, 'Søndre '));
   if (/^Søndre\s+/i.test(orig)) add(orig.replace(/^Søndre\s+/i, 'Sønder '));
@@ -948,16 +1122,21 @@ export async function lookupHouseAddress(streetName, houseNo, { postcode = '', c
   const nr = String(houseNo || '').trim().toUpperCase();
   if (!st || !nr) return null;
   const effRegion = postcode || city ? 'dk' : regionId;
-  const q = [st, nr, postcode, city].filter(Boolean).join(' ');
-  let hits = filterByPostcode(await photonSearchDk(q, 8, { regionId: effRegion }), postcode);
-  let exact = hits.find((h) => h.houseNo.toUpperCase() === nr);
-  if (!exact) {
-    const nomHits = filterByPostcode(await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
-    exact = nomHits.find((h) => h.houseNo.toUpperCase() === nr);
-    if (!hits.length) hits = nomHits;
+  const variants = [st, ...danishSpellingVariants(st)];
+  let fallbackHit = null;
+  for (const candSt of variants) {
+    const q = [candSt, nr, postcode, city].filter(Boolean).join(' ');
+    let hits = filterByPostcode(await photonSearchDk(q, 8, { regionId: effRegion }), postcode);
+    let exact = hits.find((h) => h.houseNo.toUpperCase() === nr);
+    if (!exact) {
+      const nomHits = filterByPostcode(await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
+      exact = nomHits.find((h) => h.houseNo.toUpperCase() === nr);
+      if (!hits.length) hits = nomHits;
+    }
+    if (exact) return exact;
+    if (!fallbackHit && hits[0]) fallbackHit = hits[0];
   }
-  if (exact) return exact;
-  return requireExactHouse ? null : hits[0] || null;
+  return requireExactHouse ? null : fallbackHit;
 }
 
 function levenshteinDistance(a, b) {
@@ -1045,7 +1224,7 @@ export function matchPlaceNameInText(placeName, textLow, textWords = null) {
 export async function lookupStreetDisambiguated(
   primaryStreet,
   otherStreets = [],
-  { postcode = '', city = '', municipality = '', muniAnchor = null, postcodeAnchor = null, regionId = 'dk', rawText = '' } = {}
+  { postcode = '', city = '', municipality = '', muniAnchor = null, postcodeAnchor = null, cityAnchor = null, regionId = 'dk', rawText = '' } = {}
 ) {
   const st = normalizeStreetToken(primaryStreet);
   if (!st) return null;
@@ -1210,6 +1389,17 @@ export async function lookupStreetDisambiguated(
     }
   }
 
+  // If an explicit town/city anchor was resolved (e.g. "Gammel Skørping", "Ravnkilde"), ensure we probe primaryStreet near it
+  if (cityAnchor && !pool.some((c) => distMetersSimple(c, cityAnchor) <= 12000)) {
+    const cArea = [cityAnchor.postcode, cityAnchor.city || city].filter(Boolean).join(' ').trim();
+    if (cArea) {
+      const localCityHits = await queryFor(st, cArea);
+      if (localCityHits.length) {
+        pool = filterExact([...pool, ...localCityHits]);
+      }
+    }
+  }
+
   if (pool.length === 1 && (hasExplicitArea || neighborHitsByName.size < 2)) return pool[0];
 
   let best = pool[0];
@@ -1223,6 +1413,12 @@ export async function lookupStreetDisambiguated(
       if (dp <= 12000) score += 16;
       else if (dp <= 22000) score += 6;
       else score -= 18;
+    }
+    if (cityAnchor) {
+      const dc = distMetersSimple(cand, cityAnchor);
+      if (dc <= 8000) score += 14;
+      else if (dc <= 16000) score += 7;
+      else if (dc > 30000) score -= 8;
     }
     if (muniAnchor) {
       const dm = distMetersSimple(cand, muniAnchor);
@@ -1925,6 +2121,29 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
 
 // --- Full deterministic location resolution pipeline (zero AI, zero paid keys, zero 401 DAWA) ---
 
+// Compute arc-length midpoint of a [[lat, lon], ...] polyline
+function polylineArcMidpoint(pts) {
+  if (!Array.isArray(pts) || !pts.length) return null;
+  if (pts.length === 1) return { lat: pts[0][0], lon: pts[0][1] };
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) {
+    cum.push(cum[i - 1] + distMetersSimple({ lat: pts[i - 1][0], lon: pts[i - 1][1] }, { lat: pts[i][0], lon: pts[i][1] }));
+  }
+  const half = cum[cum.length - 1] / 2;
+  for (let i = 1; i < pts.length; i++) {
+    if (cum[i] >= half) {
+      const segLen = Math.max(1e-6, cum[i] - cum[i - 1]);
+      const t = (half - cum[i - 1]) / segLen;
+      return {
+        lat: Number((pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t).toFixed(6)),
+        lon: Number((pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t).toFixed(6)),
+      };
+    }
+  }
+  const m = pts[Math.floor(pts.length / 2)];
+  return { lat: m[0], lon: m[1] };
+}
+
 // Fetch driving road geometry between two endpoints via public OSRM (cached via fetchJsonSafe, graceful fallback)
 async function routeRoadPolylineOsrm(pA, pB) {
   if (!pA || !pB) return null;
@@ -1938,24 +2157,7 @@ async function routeRoadPolylineOsrm(pA, pB) {
   // Reject huge detours (> 2.4x straight-line distance) that mean the road is disconnected
   if (Number(route.distance || 0) > directM * 2.4 + 400) return null;
   const pts = coords.map(([lon, lat]) => [Number(lat.toFixed(6)), Number(lon.toFixed(6))]);
-  // Find arc-length midpoint along the actual curved road!
-  const cum = [0];
-  for (let i = 1; i < pts.length; i++) {
-    cum.push(cum[i - 1] + distMetersSimple({ lat: pts[i - 1][0], lon: pts[i - 1][1] }, { lat: pts[i][0], lon: pts[i][1] }));
-  }
-  const half = cum[cum.length - 1] / 2;
-  let mid = { lat: pts[Math.floor(pts.length / 2)][0], lon: pts[Math.floor(pts.length / 2)][1] };
-  for (let i = 1; i < pts.length; i++) {
-    if (cum[i] >= half) {
-      const segLen = Math.max(1e-6, cum[i] - cum[i - 1]);
-      const t = (half - cum[i - 1]) / segLen;
-      mid = {
-        lat: Number((pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t).toFixed(6)),
-        lon: Number((pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t).toFixed(6)),
-      };
-      break;
-    }
-  }
+  const mid = polylineArcMidpoint(pts);
   return { pts, mid };
 }
 
@@ -2041,6 +2243,49 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     postcodeAnchor = { lat: geoAnchor.lat, lon: geoAnchor.lon, postcode: '', city: '', label: 'GeoPDF' };
   }
 
+  // Helper to resolve a Danish settlement/town/village (trying Danish spelling variants like aa <-> å)
+  const resolveSettlementDk = async (placeName, nearCenter = null) => {
+    const p = normalizeStreetToken(placeName);
+    if (!p || p.length < 3) return null;
+    const isSettlement = (h) => /village|hamlet|town|suburb|city|locality|administrative|quarter|neighbourhood/i.test(h.type);
+    const variants = [p, ...danishSpellingVariants(p)];
+    let best = null;
+    for (const v of variants) {
+      const hits = await nominatimSearchDk(v, 6, { regionId, bounded: regionId !== 'dk' });
+      const pool = hits.filter(isSettlement);
+      const use = pool.length ? pool : hits;
+      if (use.length) {
+        if (nearCenter) {
+          use.sort((a, b) => distMetersSimple(a, nearCenter) - distMetersSimple(b, nearCenter));
+        }
+        best = use[0];
+        break;
+      }
+    }
+    if (!best && regionId !== 'dk') {
+      for (const v of variants) {
+        const dkHits = await nominatimSearchDk(v, 5, { regionId: 'dk', bounded: false });
+        const pool = dkHits.filter(isSettlement);
+        const use = pool.length ? pool : dkHits;
+        if (use.length) {
+          if (nearCenter) use.sort((a, b) => distMetersSimple(a, nearCenter) - distMetersSimple(b, nearCenter));
+          best = use[0];
+          break;
+        }
+      }
+    }
+    return best;
+  };
+
+  // Resolve explicit city/town anchor when no verified postcodeAnchor exists (e.g. "Skindbjergvej, Gammel Skørping", "Ravnkilde")
+  let cityAnchor = null;
+  if (city && !postcodeAnchor) {
+    const cHit = await resolveSettlementDk(city, muniAnchor);
+    if (cHit && (!muniAnchor || distMetersSimple(cHit, muniAnchor) <= 45000)) {
+      cityAnchor = cHit;
+    }
+  }
+
   const result = {
     method: '',
     confidence: 'low',
@@ -2054,13 +2299,13 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     notes: [],
   };
 
-  // Strategy 1: House number interval (e.g. "Bredgade mellem nr. 10 og 24, 9610 Nørager")
+  // Strategy 1: House number interval (e.g. "Bredgade mellem nr. 10 og 24, 9610 Nørager", "Ndr Truevej 3-23")
   if (parsed.houseNumberRange) {
     const st = primaryStreet || parsed.houseNumberRange.street;
     report(`Slår husnumre ${st} nr. ${parsed.houseNumberRange.from} og ${parsed.houseNumberRange.to} op i OpenStreetMap...`);
     const [pA, pB] = await Promise.all([
-      lookupHouseAddress(st, parsed.houseNumberRange.from, { postcode, city }),
-      lookupHouseAddress(st, parsed.houseNumberRange.to, { postcode, city }),
+      lookupHouseAddress(st, parsed.houseNumberRange.from, { postcode, city, regionId }),
+      lookupHouseAddress(st, parsed.houseNumberRange.to, { postcode, city, regionId }),
     ]);
     if (pA && pB) {
       result.method = 'OpenStreetMap husnummer-interval';
@@ -2068,11 +2313,14 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       result.primaryStreet = pA.name || st;
       result.postcode = pA.postcode || postcode;
       result.city = pA.city || city;
-      result.endpoints = [
-        [pA.lat, pA.lon],
-        [pB.lat, pB.lon],
-      ];
-      result.center = { lat: (pA.lat + pB.lat) / 2, lon: (pA.lon + pB.lon) / 2 };
+      const routed = await routeRoadPolylineOsrm(pA, pB);
+      result.endpoints = routed
+        ? routed.pts
+        : [
+            [pA.lat, pA.lon],
+            [pB.lat, pB.lon],
+          ];
+      result.center = routed?.mid || { lat: (pA.lat + pB.lat) / 2, lon: (pA.lon + pB.lon) / 2 };
       result.labels = [pA.label, pB.label];
       return result;
     }
@@ -2237,7 +2485,79 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     }
   }
 
-  // Strategy 6: Street center via Photon/Nominatim with postcode, municipality, region & multi-street triangulation!
+  // Strategy 5b: Bus-detour between two named settlements/villages (e.g. "Omkørsel: Oue Vive" / "Omkørsel Valsgaard-Hobro")
+  // Activates only when there is no explicit filename/labeled/house/junction closure street.
+  if (
+    (parsed.betweenPlaces || parsed.unservedStop) &&
+    !parsed.fileNameHints?.streets?.length &&
+    !(parsed.labeledStreets || []).filter((s) => !(parsed.detourStreets || []).some((d) => d.toLowerCase() === s.toLowerCase())).length
+  ) {
+    if (parsed.betweenPlaces) {
+      const [nameA, nameB] = parsed.betweenPlaces;
+      report(`Slår omkørselsstrækning mellem "${nameA}" og "${nameB}" op i OpenStreetMap...`);
+      const pA = await resolveSettlementDk(nameA, muniAnchor);
+      const pB = await resolveSettlementDk(nameB, pA || muniAnchor);
+      if (pA && pB) {
+        const spanM = distMetersSimple(pA, pB);
+        if (spanM >= 350 && spanM <= 18000) {
+          const midAB = { lat: (pA.lat + pB.lat) / 2, lon: (pA.lon + pB.lon) / 2 };
+          let pStop = null;
+          if (parsed.unservedStop) {
+            const candStop = await resolveSettlementDk(parsed.unservedStop, midAB);
+            if (candStop && distMetersSimple(candStop, midAB) <= Math.max(4000, spanM * 1.1)) {
+              pStop = candStop;
+            }
+          }
+          let pts = [];
+          let centerPt = pStop ? { lat: pStop.lat, lon: pStop.lon } : null;
+          if (pStop) {
+            const [r1, r2] = await Promise.all([routeRoadPolylineOsrm(pA, pStop), routeRoadPolylineOsrm(pStop, pB)]);
+            if (r1 && r2) {
+              pts = [...r1.pts, ...r2.pts.slice(1)];
+              centerPt = polylineArcMidpoint(pts);
+            } else {
+              const rDirect = await routeRoadPolylineOsrm(pA, pB);
+              pts = rDirect ? rDirect.pts : [[pA.lat, pA.lon], [pStop.lat, pStop.lon], [pB.lat, pB.lon]];
+              centerPt = rDirect?.mid || { lat: pStop.lat, lon: pStop.lon };
+            }
+          } else {
+            const rDirect = await routeRoadPolylineOsrm(pA, pB);
+            if (rDirect) {
+              pts = rDirect.pts;
+              centerPt = rDirect.mid;
+            } else {
+              pts = [[pA.lat, pA.lon], [pB.lat, pB.lon]];
+              centerPt = midAB;
+            }
+          }
+          result.method = pStop ? 'OpenStreetMap by-til-by (ikke-betjent stop)' : 'OpenStreetMap by-til-by strækning';
+          result.confidence = pStop ? 'high' : 'medium';
+          result.primaryStreet = pStop ? `${nameA} – ${parsed.unservedStop} – ${nameB}` : `${nameA} – ${nameB}`;
+          result.postcode = pStop?.postcode || pA.postcode || postcode;
+          result.city = pStop?.city || pA.city || city || nameA;
+          result.center = centerPt;
+          result.endpoints = pts;
+          result.labels = [pA.label, ...(pStop ? [pStop.label] : []), pB.label];
+          return result;
+        }
+      }
+    }
+    if (!primaryStreet && parsed.unservedStop) {
+      const pStop = await resolveSettlementDk(parsed.unservedStop, muniAnchor);
+      if (pStop) {
+        result.method = 'OpenStreetMap ikke-betjent stoppested';
+        result.confidence = 'medium';
+        result.primaryStreet = parsed.unservedStop;
+        result.postcode = pStop.postcode || postcode;
+        result.city = pStop.city || city || parsed.unservedStop;
+        result.center = { lat: pStop.lat, lon: pStop.lon };
+        result.labels = [pStop.label];
+        return result;
+      }
+    }
+  }
+
+  // Strategy 6: Street center via Photon/Nominatim with postcode, municipality, city, region & multi-street triangulation!
   const streetTryOrder = [primaryStreet, ...(parsed.streetCandidates || [])].filter(Boolean);
   const seenStreetTry = new Set();
   for (const candStreet of streetTryOrder.slice(0, 4)) {
@@ -2251,6 +2571,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       municipality,
       muniAnchor,
       postcodeAnchor,
+      cityAnchor,
       regionId,
       rawText,
     });
@@ -2264,9 +2585,12 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       const crossCands = (parsed.streetCandidates || [])
         .filter((s) => s && s.length >= 6 && STRICT_ROAD_SUFFIX_RE.test(s) && s.toLowerCase() !== mainLow && !detourSet.has(s.toLowerCase()))
         .slice(0, 3);
+      const useCityOrigin =
+        cityAnchor && distMetersSimple(sc, cityAnchor) > 700 && distMetersSimple(sc, cityAnchor) <= 15000;
+      const crossOrigin = useCityOrigin ? cityAnchor : sc;
       const crossHits = [];
       for (const other of crossCands) {
-        const j = await findOsmIntersection(mainRoadName, other, sc.lat, sc.lon, 7000, { skipOverpass: true });
+        const j = await findOsmIntersection(mainRoadName, other, crossOrigin.lat, crossOrigin.lon, 7000, { skipOverpass: true });
         if (j) crossHits.push(j);
         if (crossHits.length >= 2) break;
       }
@@ -2314,6 +2638,25 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
           result.endpoints = h.crossSegment;
         }
         return result;
+      }
+
+      // When a long rural road's OSM midpoint sits > 700 m away from the plan's explicitly named village/town
+      // (e.g. "Døstrupvej" in Ravnkilde, "Skindbjergvej, Gammel Skørping"), snap the town anchor onto that road!
+      if (useCityOrigin) {
+        const snappedAtCity = await snapCoordToNamedRoadOsm(cityAnchor, [mainRoadName], 1400, { maxSnapM: 1200 });
+        if (snappedAtCity && snappedAtCity.distFromCoordM <= 1200) {
+          result.method = 'OpenStreetMap vejopslag (by-anker vejsnap)';
+          result.confidence = 'medium';
+          result.primaryStreet = mainRoadName;
+          result.postcode = sc.postcode || cityAnchor.postcode || postcode;
+          result.city = cityAnchor.city || sc.city || city;
+          result.center = { lat: snappedAtCity.lat, lon: snappedAtCity.lon };
+          result.labels = [`${mainRoadName} (${city})`];
+          if (Array.isArray(snappedAtCity.segment) && snappedAtCity.segment.length >= 2) {
+            result.endpoints = snappedAtCity.segment;
+          }
+          return result;
+        }
       }
 
       result.method =
