@@ -389,6 +389,21 @@ function ensureTesseractLoaded() {
   return tesseractLoadPromise;
 }
 
+// Count unique street labels located inside the map frame (excluding bottom-right CAD title blocks and weak-suffix towns)
+export function countInMapStreetLabels(labels) {
+  const names = [];
+  const seen = new Set();
+  for (const lb of labels || []) {
+    if (!lb?.text) continue;
+    if (lb.nx > 0.56 && lb.ny > 0.8) continue;
+    const k = String(lb.text).toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    names.push(lb.text);
+  }
+  return countRealStreets({ streetCandidates: names });
+}
+
 // Extract normalized full-page (nx, ny) street-label anchors from Tesseract blocks output on a tile or rotated crop
 export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight, rotMeta = null) {
   if (!Array.isArray(blocks) || !subWidth || !subHeight) return [];
@@ -410,7 +425,11 @@ export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight,
         const rcx = (bb.x0 + bb.x1) / 2;
         const rcy = (bb.y0 + bb.y1) / 2;
         let nx, ny;
-        if (rotMeta) {
+        if (rotMeta?.rotate90 && tile) {
+          // +90° clockwise rotation of tile: rotated (u', v') maps back to tile (u = v', v = 1 - u')
+          nx = Math.max(0, Math.min(1, tx + (rcy / subHeight) * tw));
+          ny = Math.max(0, Math.min(1, ty + (1 - rcx / subWidth) * th));
+        } else if (rotMeta) {
           ({ nx, ny } = unrotateCropPointToPage(rcx, rcy, rotMeta));
         } else {
           nx = Math.max(0, Math.min(1, tx + (rcx / subWidth) * tw));
@@ -511,8 +530,22 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
     if (tileParts.length) {
       combined = [combined, ...tileParts].filter(Boolean).join('\n');
     }
-    // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 4 unique street labels
-    if (uniqueSoFar.size < 4) {
+    // Pass 4a-vert: +90° vertical tile sweep when 0° tiles yielded < 4 real in-map street labels
+    // (rescues north-south Danish road labels printed bottom-to-top, e.g. Bolleskovvej, Ulvebakkevej)
+    if (countInMapStreetLabels(ocrMapLabels) < 4) {
+      const vParts = [];
+      for (const tile of MAP_OCR_TILES) {
+        const tileCanvas = makeOcrCanvas(sourceCanvas, 90, tile, 1800, { whiteAnchored: true });
+        const res = await runPass(tileCanvas, `Aflæser lodrette vejnavne (${tile.name})`, '11', true);
+        if (res.text) vParts.push(res.text);
+        if (res.blocks?.length) {
+          pushLabels(extractOcrMapLabelsFromBlocks(res.blocks, tile, tileCanvas.width, tileCanvas.height, { rotate90: true }));
+        }
+      }
+      if (vParts.length) combined = [combined, ...vParts].filter(Boolean).join('\n');
+    }
+    // Pass 4b: Diagonal road-label sweep when 0° + 90° tiles still yielded < 4 real in-map street labels
+    if (countInMapStreetLabels(ocrMapLabels) < 4) {
       const crop = MAP_OCR_CENTER_CROP;
       const sx = Math.round(crop.x * sourceCanvas.width);
       const sy = Math.round(crop.y * sourceCanvas.height);
@@ -539,8 +572,8 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
         pushLabels(extractOcrMapLabelsFromBlocks(res.blocks || [], null, diag, diag, rotMeta));
       }
     }
-    // Pass 4c: Mild-contrast angled 2x2 tiles when still < 4 street labels (rescues dense town maps with gray building footprints)
-    if (uniqueSoFar.size < 4) {
+    // Pass 4c: Mild-contrast angled 2x2 tiles when still < 4 real in-map street labels (rescues dense town maps with gray building footprints)
+    if (countInMapStreetLabels(ocrMapLabels) < 4) {
       for (const deg of MAP_OCR_MILD_ANGLES) {
         for (const tile of MAP_OCR_MILD_TILES) {
           const sx = Math.round(tile.x * sourceCanvas.width);

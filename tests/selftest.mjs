@@ -33,6 +33,7 @@ import {
   MAP_OCR_MILD_TILES,
   MAP_OCR_MILD_ANGLES,
   applyWhiteAnchoredContrast,
+  countInMapStreetLabels,
   extractOcrMapLabelsFromBlocks,
 } from '../doc-extract.js';
 import {
@@ -189,8 +190,24 @@ async function runNodeTiledMapOcr(page, cacheKey = '') {
       }
     }
   }
-  // Pass 4b: Diagonal road-label sweep when 0° tiles yielded < 4 unique street labels
-  if (mapLabels.length < 4) {
+  // Pass 4a-vert: +90° vertical tile sweep when 0° tiles yielded < 4 real in-map street labels
+  if (countInMapStreetLabels(mapLabels) < 4) {
+    for (const tile of MAP_OCR_TILES) {
+      const sub = makeNodeOcrSubCanvas(canvas, 90, tile, 1800, { whiteAnchored: true });
+      const res = await tesseractWorker.recognize(sub.toBuffer('image/png'), {}, { blocks: true });
+      const txt = cleanOcrText(res?.data?.text || '');
+      if (txt) parts.push(txt);
+      for (const lb of extractOcrMapLabelsFromBlocks(res?.data?.blocks || [], tile, sub.width, sub.height, { rotate90: true })) {
+        const k = lb.text.toLowerCase();
+        if (!seenLabel.has(k)) {
+          seenLabel.add(k);
+          mapLabels.push(lb);
+        }
+      }
+    }
+  }
+  // Pass 4b: Diagonal road-label sweep when 0° + 90° tiles still yielded < 4 real in-map street labels
+  if (countInMapStreetLabels(mapLabels) < 4) {
     const { createCanvas } = napiCanvasMod;
     const crop = MAP_OCR_CENTER_CROP;
     const sx = Math.round(crop.x * canvas.width);
@@ -223,8 +240,8 @@ async function runNodeTiledMapOcr(page, cacheKey = '') {
       }
     }
   }
-  // Pass 4c: Mild-contrast angled 2x2 tiles when still < 4 unique street labels (rescues town maps with gray buildings)
-  if (mapLabels.length < 4) {
+  // Pass 4c: Mild-contrast angled 2x2 tiles when still < 4 real in-map street labels (rescues town maps with gray buildings)
+  if (countInMapStreetLabels(mapLabels) < 4) {
     const { createCanvas } = napiCanvasMod;
     for (const deg of MAP_OCR_MILD_ANGLES) {
       for (const tile of MAP_OCR_MILD_TILES) {
@@ -433,7 +450,7 @@ async function runSingleCase(rec, matchedFile) {
           (!afterStd.primaryStreet || (countRealStreets(afterStd) < 3 && !hasConfirmedPc))
         ) {
           try {
-            const tileKey = `ocr_tiles_v4|${path.basename(matchedFile)}|${stat.size}`;
+            const tileKey = `ocr_tiles_v5|${path.basename(matchedFile)}|${stat.size}`;
             const tileOcr = await runNodeTiledMapOcr(page, tileKey);
             if (tileOcr?.text) {
               ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
@@ -517,7 +534,7 @@ async function runSingleCase(rec, matchedFile) {
         pred.autoSegments = [resolved.endpoints];
       }
 
-      const applyProjectedCv = async (proj, labelSuffix, { maxSnapDistM = 260, requireSnapIfFar = false } = {}) => {
+      const applyProjectedCv = async (proj, labelSuffix, { maxSnapDistM = 260, requireSnapIfFar = false, requireSnap = false } = {}) => {
         if (!proj?.center) return false;
         const roadCands = [resolved.primaryStreet, ...(parsed.streetCandidates || [])].filter(Boolean);
         const snapped = roadCands.length
@@ -532,6 +549,7 @@ async function runSingleCase(rec, matchedFile) {
           pred.method = `${pred.method || 'OSM'} + ${labelSuffix}-vejsnap`;
           return true;
         }
+        if (requireSnap) return false;
         // Guard: never let a coarse unsnapped Auto-overlay drag an explicitly named filename road > 650 m off-road!
         if (requireSnapIfFar && resolved.center && parsed.fileNameHints?.streets?.length) {
           const dLat = (proj.center.lat - resolved.center.lat) * 111320;
@@ -561,14 +579,21 @@ async function runSingleCase(rec, matchedFile) {
           const autoTf = selectBestAutoTransform(matched, { aspect: pageAspect });
           if (autoTf) {
             pred.autoOverlayLabel = autoTf.matchedPair.join(' + ');
-            // When 3+ map labels verify the overlay geometry and no high-confidence location/line was already found,
-            // project CV-detected red lines / O45 barriers through the Helmert transform onto GPS!
-            if (autoTf.verifiedInliers >= 1 && resolved.confidence !== 'high') {
+            // When 3+ map labels verify the overlay geometry, project CV-detected red lines / O45 barriers through Helmert:
+            // - Always refine non-high-confidence matches
+            // - Also refine implicit map-OCR 'OpenStreetMap kort-tværveje' (which spans arbitrary map cross-streets),
+            //   requiring a clean road-snap onto the plan's road so verified lines are never degraded!
+            const isImplicitCross = resolved.method === 'OpenStreetMap kort-tværveje';
+            if (autoTf.verifiedInliers >= 1 && (resolved.confidence !== 'high' || isImplicitCross)) {
               const cvFeats = await ensureCvForProjection();
               const proj = projectClosureThroughTransform(autoTf, cvFeats, { anchorCenter: resolved.center });
               // Coarse rural overlays (scale > 4 km) have ~250-400 m midpoint drift -> allow wider snap onto the plan's primary road
               const snapDist = autoTf.scaleMPerUnit > 4000 ? 480 : 260;
-              await applyProjectedCv(proj, 'Auto-overlay CV', { maxSnapDistM: snapDist, requireSnapIfFar: true });
+              await applyProjectedCv(proj, 'Auto-overlay CV', {
+                maxSnapDistM: snapDist,
+                requireSnapIfFar: true,
+                requireSnap: isImplicitCross,
+              });
             }
           }
         } catch {}

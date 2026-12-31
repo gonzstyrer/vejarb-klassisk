@@ -376,6 +376,10 @@ export function projectClosureThroughTransform(
         lenM += haversineMeters(geoPts[i - 1], geoPts[i]);
       }
       if (lenM < 12 || lenM > 4500) continue;
+      let planLen = 0;
+      for (let i = 1; i < pts.length; i++) {
+        planLen += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      }
       const endToEndM = haversineMeters(geoPts[0], geoPts[geoPts.length - 1]);
       const isClosedLoop = endToEndM < lenM * 0.22;
       const mid = geoPts[Math.floor(geoPts.length / 2)];
@@ -384,6 +388,7 @@ export function projectClosureThroughTransform(
         coords: geoPts.map((p) => [p.lat, p.lon]),
         mid,
         lenM,
+        planLen,
         isClosedLoop,
         weight: (seg.pixelCount || lenM) + lenM * 2,
       });
@@ -410,7 +415,12 @@ export function projectClosureThroughTransform(
     geoO45.push(g);
   }
 
-  if (projected.length) {
+  // When only tiny HSV-red fragments (< 4.5% of page, e.g. a red A39 warning triangle icon or copyright strip)
+  // were detected alongside 2+ genuine red/white O45 barriers, prefer the O45 barriers!
+  const hsvTooTinyVsO45 =
+    source === 'hsv-red-line' && geoO45.length >= 2 && projected.length > 0 && projected[0].planLen < 0.045;
+
+  if (projected.length && !hsvTooTinyVsO45) {
     // Keep top closure segments that belong to the same work zone (within 600 m of the strongest segment)
     const primary = projected[0];
     const kept = [primary];

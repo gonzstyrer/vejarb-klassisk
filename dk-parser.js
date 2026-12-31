@@ -2019,7 +2019,7 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
   for (const lb of mapLabels) {
     const txt = String(lb?.text || '').replace(/\s+/g, ' ').trim();
     if (txt.length < 4 || txt.length > 36) continue;
-    if (lb.nx > 0.88 || lb.ny > 0.90) continue;
+    if (lb.nx > 0.88 || lb.ny > 0.90 || (lb.nx > 0.56 && lb.ny > 0.82)) continue;
     if (/\d/.test(txt) || /[/:=()]/.test(txt)) continue;
     if (!/^[A-ZÆØÅ]/.test(txt)) continue;
     const first = txt.split(/\s+/)[0];
@@ -2597,7 +2597,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       const detourSet = new Set((parsed.detourStreets || []).map((s) => s.toLowerCase()));
       const crossCands = (parsed.streetCandidates || [])
         .filter((s) => s && s.length >= 6 && STRICT_ROAD_SUFFIX_RE.test(s) && s.toLowerCase() !== mainLow && !detourSet.has(s.toLowerCase()))
-        .slice(0, 3);
+        .slice(0, 6);
       const useCityOrigin =
         cityAnchor && distMetersSimple(sc, cityAnchor) > 700 && distMetersSimple(sc, cityAnchor) <= 15000;
       const crossOrigin = useCityOrigin ? cityAnchor : sc;

@@ -10,13 +10,13 @@ import {
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20261231e';
+} from './dk-parser.js?v=20261231f';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   geoPdfControlPairs,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261231e';
+} from './doc-extract.js?v=20261231f';
 import {
   computeHelmertTransform,
   computeAffineTransform,
@@ -25,7 +25,7 @@ import {
   selectBestAutoTransform,
   projectClosureThroughTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261231d';
+} from './geo-overlay.js?v=20261231f';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -891,7 +891,7 @@ function handleCalibrationMapClick(lat, lon) {
   }
 }
 
-function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering', { autoProjectCv = false } = {}) {
+function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering', { autoProjectCv = false, requireSnap = false } = {}) {
   const active = state.plans[state.activePlanIdx];
   if (!active || !transform) return;
   removePlanOverlay();
@@ -929,8 +929,8 @@ function activatePlanOverlay(transform, sourceLabel = '2-punkts kalibrering', { 
     // Ensure drawing mode is ready right away for click-through drawing on the overlay
     setDrawMode('closure');
 
-    if (autoProjectCv && hasCv && state.closureSegments.length === 0) {
-      await projectDetectedCvToMap();
+    if (autoProjectCv && hasCv && (state.closureSegments.length === 0 || requireSnap)) {
+      await projectDetectedCvToMap({ requireSnap });
       return;
     }
 
@@ -954,7 +954,7 @@ function removePlanOverlay() {
   $('overlay-controls')?.classList.add('hidden');
 }
 
-async function projectDetectedCvToMap() {
+async function projectDetectedCvToMap({ requireSnap = false } = {}) {
   const active = state.plans[state.activePlanIdx];
   const tf = state.overlayTransform;
   const cv = active?.cvResult;
@@ -984,6 +984,8 @@ async function projectDetectedCvToMap() {
         : null;
     if (snapped && snapped.distFromCoordM <= maxSnapDistM && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
       projectedSegs.push(snapped.segment);
+    } else if (requireSnap) {
+      return;
     } else {
       // Guard: never let a coarse unsnapped Auto-overlay drag an explicitly named filename road > 650 m off-road
       if (!isGeoPdf && anchorCenter && state.lastParsed?.fileNameHints?.streets?.length) {
@@ -1417,8 +1419,10 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
         const autoTf = selectBestAutoTransform(matched, { aspect: pageAspect });
         if (autoTf) {
           autoOverlayLabel = `Automatisk kortmatch (${autoTf.matchedPair.join(' + ')})`;
+          const isImplicitCross = resolved.method === 'OpenStreetMap kort-tværveje';
           activatePlanOverlay(autoTf, autoOverlayLabel, {
-            autoProjectCv: autoTf.verifiedInliers >= 1 && state.closureSegments.length === 0,
+            autoProjectCv: autoTf.verifiedInliers >= 1 && (state.closureSegments.length === 0 || isImplicitCross),
+            requireSnap: isImplicitCross && state.closureSegments.length > 0,
           });
         }
       } catch {}

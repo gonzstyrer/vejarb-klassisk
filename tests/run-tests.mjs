@@ -19,7 +19,15 @@ import {
   findOsmIntersection,
   setGeoCacheHooks,
 } from '../dk-parser.js';
-import { extractGeoPdfFromBytes, geoPdfControlPairs, reconstructPdfTextRuns, applyWhiteAnchoredContrast, unrotateCropPointToPage } from '../doc-extract.js';
+import {
+  extractGeoPdfFromBytes,
+  geoPdfControlPairs,
+  reconstructPdfTextRuns,
+  applyWhiteAnchoredContrast,
+  unrotateCropPointToPage,
+  countInMapStreetLabels,
+  extractOcrMapLabelsFromBlocks,
+} from '../doc-extract.js';
 import {
   latLonToMercator,
   mercatorToLatLon,
@@ -406,6 +414,16 @@ await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 
   });
   assert.ok(proj && proj.center && proj.segments.length === 1, 'Skal projektere CV-rød spærring gennem Helmert-transform til GPS');
   assert.ok(Math.abs(proj.center.lat - gMid.lat) < 0.001 && Math.abs(proj.center.lon - gMid.lon) < 0.001);
+  // Tiny HSV red sign icon (< 4.5% of page) must yield to 2+ genuine O45 barriers
+  const projO45 = projectClosureThroughTransform(tf0, {
+    redSegments: [{ points: [[0.74, 0.80], [0.75, 0.82]], pixelCount: 80 }],
+    o45Candidates: [
+      { nx: 0.48, ny: 0.50 },
+      { nx: 0.52, ny: 0.50 },
+    ],
+  });
+  assert.ok(projO45 && projO45.source === 'o45-barriers', '2+ O45-bomme skal slå små røde skilte-trekanter (< 4,5 % af siden)');
+  assert.ok(Math.abs(projO45.center.lat - gMid.lat) < 0.001 && Math.abs(projO45.center.lon - gMid.lon) < 0.001);
   const lsTf = computeHelmertLeastSquares([
     { planPt: { x: 0.1, y: 0.2 }, geoPt: gA },
     { planPt: { x: 0.9, y: 0.8 }, geoPt: gB },
@@ -458,6 +476,27 @@ await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele 
   // Inverse rotation of rotated OCR center-crop maps center back to crop center
   const back = unrotateCropPointToPage(500, 500, { diag: 1000, sc: 0.75, deg: -22, crop: { x: 0.1, y: 0.1, w: 0.8, h: 0.8 }, pageW: 2000, pageH: 2000 });
   assert.ok(Math.abs(back.nx - 0.5) < 1e-4 && Math.abs(back.ny - 0.5) < 1e-4);
+  // countInMapStreetLabels ignores bottom-right title-block labels & weak-suffix towns
+  assert.equal(
+    countInMapStreetLabels([
+      { text: 'Asbækholtvej', nx: 0.24, ny: 0.17 },
+      { text: 'Hylholtvej', nx: 0.67, ny: 0.84 },
+      { text: 'Dronninglund', nx: 0.72, ny: 0.89 },
+    ]),
+    1,
+    'Titelblok-labels i nederste højre hjørne må ikke tælle med som kort-vejnavne'
+  );
+  // +90° rotated tile OCR maps vertical road-label bbox back to original full-page (nx, ny)
+  const rotLabels = extractOcrMapLabelsFromBlocks(
+    [{ paragraphs: [{ lines: [{ text: 'Ulvebakkevej', bbox: { x0: 100, x1: 300, y0: 400, y1: 600 } }] }] }],
+    { x: 0.46, y: 0.47, w: 0.5, h: 0.45 },
+    1000,
+    1000,
+    { rotate90: true }
+  );
+  assert.equal(rotLabels.length, 1);
+  assert.equal(rotLabels[0].text, 'Ulvebakkevej');
+  assert.ok(Math.abs(rotLabels[0].nx - (0.46 + 0.5 * 0.5)) < 1e-4 && Math.abs(rotLabels[0].ny - (0.47 + 0.8 * 0.45)) < 1e-4);
 });
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {
