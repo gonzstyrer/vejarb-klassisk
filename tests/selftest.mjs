@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   parseDanishClosureText,
+  boostStreetsNearCvClosure,
   resolveClosureWithOpenGeo,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
@@ -414,18 +415,21 @@ async function runSingleCase(rec, matchedFile) {
       }
 
       // Pass 4: Tiled high-contrast + diagonal map OCR when standard OCR still found no coords/junctions/house-range
-      // and < 3 streets without postcode (rescues rural cross-streets & town-map labels for auto-georeferencing)
+      // and < 3 streets without a confirmed city-paired postcode (unverified OCR digits like "3230" must not block Pass 4!)
       if (USE_OCR && needsMapOcr && !geoPdf?.isGeoPdf) {
         const afterStd = parseDanishClosureText(
           [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n'),
           rec.fileName
+        );
+        const hasConfirmedPc = Boolean(
+          afterStd.postcode && (afterStd.postcodes?.[0]?.city || afterStd.fileNameHints?.postcodes?.length)
         );
         if (
           !afterStd.coords &&
           !afterStd.houseNumberRange &&
           !afterStd.betweenStreets &&
           !afterStd.junctions.length &&
-          (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 3 && !afterStd.postcode))
+          (!afterStd.primaryStreet || (afterStd.streetCandidates.length < 3 && !hasConfirmedPc))
         ) {
           try {
             const tileKey = `ocr_tiles_v4|${path.basename(matchedFile)}|${stat.size}`;
@@ -443,7 +447,41 @@ async function runSingleCase(rec, matchedFile) {
     }
 
     const combinedText = [textInfo.titleBlockText, textInfo.fullText, ocrText].filter(Boolean).join('\n');
-    const parsed = parseDanishClosureText(combinedText, rec.fileName);
+    let parsed = parseDanishClosureText(combinedText, rec.fileName);
+    const allMapLabels = [...(textInfo.mapLabels || []), ...ocrMapLabels];
+
+    const ensureCvForProjection = async () => {
+      if (!cachedCv && page) {
+        try {
+          const { canvas, ctx } = await renderPdfPageToCanvas(page, 2200);
+          cachedCv = detectClosureFeaturesFromImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
+          pred.pixelRedCount = cachedCv.redSegments.length;
+          pred.o45Count = cachedCv.o45Candidates.length;
+          pred.yellowSignCount = (cachedCv.yellowSigns || []).length;
+        } catch {}
+      }
+      return {
+        redVectors,
+        redSegments: cachedCv?.redSegments || [],
+        o45Candidates: cachedCv?.o45Candidates || [],
+        yellowSigns: cachedCv?.yellowSigns || [],
+      };
+    };
+
+    // On unlabelled scanned maps (no filename street / coords / junctions) with 2+ candidates and positioned map labels,
+    // promote any street label directly adjacent to the CV-detected red closure line!
+    if (
+      !parsed.fileNameHints?.streets?.length &&
+      !parsed.coords &&
+      !parsed.junctions?.length &&
+      parsed.streetCandidates.length >= 2 &&
+      allMapLabels.length >= 1 &&
+      page
+    ) {
+      const cvPre = await ensureCvForProjection();
+      parsed = boostStreetsNearCvClosure(parsed, allMapLabels, cvPre);
+    }
+
     pred.primaryStreet = parsed.primaryStreet;
     pred.postcode = parsed.postcode;
     pred.city = parsed.city;
@@ -470,31 +508,13 @@ async function runSingleCase(rec, matchedFile) {
       const resolved = await resolveClosureWithOpenGeo(parsed, { regionId: REGION, geoAnchor: geoCenter });
       pred.method = resolved.method;
       pred.primaryStreet = resolved.primaryStreet || pred.primaryStreet;
-      pred.postcode = resolved.postcode || pred.postcode;
+      pred.postcode = resolved.postcode;
       pred.city = resolved.city || pred.city;
-      pred.municipality = resolved.municipality || pred.municipality;
+      pred.municipality = resolved.municipality;
       pred.center = resolved.center;
       if (Array.isArray(resolved.endpoints) && resolved.endpoints.length >= 2) {
         pred.autoSegments = [resolved.endpoints];
       }
-
-      const ensureCvForProjection = async () => {
-        if (!cachedCv && page) {
-          try {
-            const { canvas, ctx } = await renderPdfPageToCanvas(page, 2200);
-            cachedCv = detectClosureFeaturesFromImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
-            pred.pixelRedCount = cachedCv.redSegments.length;
-            pred.o45Count = cachedCv.o45Candidates.length;
-            pred.yellowSignCount = (cachedCv.yellowSigns || []).length;
-          } catch {}
-        }
-        return {
-          redVectors,
-          redSegments: cachedCv?.redSegments || [],
-          o45Candidates: cachedCv?.o45Candidates || [],
-          yellowSigns: cachedCv?.yellowSigns || [],
-        };
-      };
 
       const applyProjectedCv = async (proj, labelSuffix, { maxSnapDistM = 260, requireSnapIfFar = false } = {}) => {
         if (!proj?.center) return false;
@@ -522,8 +542,6 @@ async function runSingleCase(rec, matchedFile) {
         pred.method = `${pred.method || 'OSM'} + ${labelSuffix}`;
         return true;
       };
-
-      const allMapLabels = [...(textInfo.mapLabels || []), ...ocrMapLabels];
 
       if (geoTf) {
         pred.autoOverlayLabel = 'GeoPDF';

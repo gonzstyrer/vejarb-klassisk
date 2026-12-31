@@ -486,8 +486,9 @@ export async function runDanishOcrOnCanvas(sourceCanvas, { onProgress, tryRotati
   // Pass 4: Tiled high-contrast + diagonal map OCR when standard passes found no coords/junctions/house-range
   // (rescues light-gray Standardkort & angled rural road labels needed for cross-streets & auto-georeferencing)
   const prelim = parseDanishClosureText(combined);
+  const hasConfirmedPc = Boolean(prelim.postcode && prelim.postcodes?.[0]?.city);
   const ocrMapLabels = [];
-  if (!prelim.coords && !prelim.houseNumberRange && !prelim.betweenStreets && !prelim.junctions.length && (prelim.streetCandidates.length < 3 || !prelim.postcode)) {
+  if (!prelim.coords && !prelim.houseNumberRange && !prelim.betweenStreets && !prelim.junctions.length && (prelim.streetCandidates.length < 3 || !hasConfirmedPc)) {
     const tileParts = [];
     const uniqueSoFar = new Set();
     const pushLabels = (lbs) => {

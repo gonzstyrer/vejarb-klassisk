@@ -5,17 +5,18 @@ import {
   getSafeRawPreviewMime,
   isSafePreviewDataUrl,
   parseDanishClosureText,
+  boostStreetsNearCvClosure,
   resolveClosureWithOpenGeo,
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20261231a';
+} from './dk-parser.js?v=20261231e';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   geoPdfControlPairs,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261231d';
+} from './doc-extract.js?v=20261231e';
 import {
   computeHelmertTransform,
   computeAffineTransform,
@@ -1341,9 +1342,15 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
       combinedText = textSources.join('\n');
     }
 
-    // Step C: Deterministic Danish rule parser
+    // Step C: Deterministic Danish rule parser (+ spatial CV-proximity promotion on unlabelled scanned maps)
     setStatus('Udtrækker danske vejnavne, husnumre, kryds og postnumre...');
-    const parsed = parseDanishClosureText(combinedText, active?.fileName || '');
+    let parsed = parseDanishClosureText(combinedText, active?.fileName || '');
+    if (active?.textInfo?.mapLabels?.length && active?.cvResult) {
+      parsed = boostStreetsNearCvClosure(parsed, active.textInfo.mapLabels, {
+        redVectors: active.cvResult.vectorRedCount > 0 ? active.cvResult.redSegments.filter((s) => s.source === 'pdf-red-vector') : [],
+        redSegments: active.cvResult.redSegments || [],
+      });
+    }
     state.lastParsed = parsed;
 
     let geoTf = null;

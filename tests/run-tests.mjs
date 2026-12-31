@@ -11,6 +11,7 @@ import {
   extractCoordsFromText,
   extractMentionedDistanceMeters,
   parseDanishClosureText,
+  boostStreetsNearCvClosure,
   fixDanishOcrRoadTypos,
   matchPlaceNameInText,
   extractMapPlaceCandidates,
@@ -218,6 +219,16 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
     pSdr.junctions.some(([a, b]) => a === 'Randersvej' && /Sdr\. Ringvej/i.test(b)),
     'Skal fange kryds med forkortelse uden mellemrum som "Randersvej/SDR.Ringvej"'
   );
+  const pUnlabelled = parseDanishClosureText('Stenbjergvej\nLiljevej', 'Oversigt.pdf');
+  const pBoosted = boostStreetsNearCvClosure(
+    pUnlabelled,
+    [
+      { text: 'Stenbjergvej', nx: 0.69, ny: 0.56 },
+      { text: 'Liljevej', nx: 0.21, ny: 0.49 },
+    ],
+    { redSegments: [{ points: [[0.20, 0.45], [0.26, 0.52]] }] }
+  );
+  assert.equal(pBoosted.primaryStreet, 'Liljevej', 'Vejnavn lige ved den røde spærring skal løftes frem på unavngivne kort');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {

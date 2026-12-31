@@ -621,6 +621,59 @@ export function parseDanishClosureText(rawText, fileName = '') {
   };
 }
 
+// On unlabelled map scans (no filename street, no house-number/junction/coords), promote any recognized street label
+// sitting directly adjacent to the CV-detected red closure line (dist <= 0.16 on page) over peripheral highways!
+export function boostStreetsNearCvClosure(parsed, mapLabels = [], cvFeats = null) {
+  if (!parsed || !Array.isArray(mapLabels) || !mapLabels.length || !cvFeats) return parsed;
+  if (
+    parsed.fileNameHints?.streets?.length ||
+    parsed.houseNumberRange ||
+    parsed.singleHouseNumber ||
+    parsed.betweenStreets ||
+    parsed.junctions?.length ||
+    parsed.coords
+  ) {
+    return parsed;
+  }
+  const inFrame = (nx, ny) => nx >= 0.05 && nx <= 0.88 && ny >= 0.08 && ny <= 0.89 && !(nx > 0.79 && ny > 0.48);
+  const segs = [...(cvFeats.redVectors || []), ...(cvFeats.redSegments || [])].filter((s) => {
+    const pts = Array.isArray(s?.points) ? s.points : [];
+    if (pts.length < 2) return false;
+    const cx = pts.reduce((a, p) => a + p[0], 0) / pts.length;
+    const cy = pts.reduce((a, p) => a + p[1], 0) / pts.length;
+    return inFrame(cx, cy);
+  });
+  if (!segs.length) return parsed;
+  const targetPts = segs[0].points;
+
+  const candSet = new Set((parsed.streetCandidates || []).map((s) => s.toLowerCase()));
+  const near = [];
+  for (const lb of mapLabels) {
+    const txt = normalizeStreetToken(lb?.text || '');
+    if (!txt || !candSet.has(txt.toLowerCase()) || !STRICT_ROAD_SUFFIX_RE.test(txt)) continue;
+    let bestD = Infinity;
+    for (const [px, py] of targetPts) {
+      const d = Math.hypot(lb.nx - px, lb.ny - py);
+      if (d < bestD) bestD = d;
+    }
+    if (bestD <= 0.16) {
+      near.push({ name: txt, dist: bestD });
+    }
+  }
+  if (!near.length) return parsed;
+  near.sort((a, b) => a.dist - b.dist);
+  const promoted = near[0].name;
+  const reordered = [
+    promoted,
+    ...(parsed.streetCandidates || []).filter((s) => s.toLowerCase() !== promoted.toLowerCase()),
+  ];
+  return {
+    ...parsed,
+    primaryStreet: promoted,
+    streetCandidates: reordered,
+  };
+}
+
 // --- Open, free, token-free geocoding: Photon (Komoot/OSM) + Nominatim (OSM) with caching & gentle throttling ---
 
 const geoCache = new Map();
@@ -1223,21 +1276,25 @@ export async function lookupStreetDisambiguated(
     }
   }
 
-  // Cross-check guard: when no explicit postcode/municipality confirmed this street and ZERO plan neighbor streets
-  // sit near the best candidate, check whether >= 2 distinct neighbor streets cluster together elsewhere (<= 2.5 km).
-  // If so, this street name is missing/differently named in OSM in the real town (e.g. a square "Store Torv" vs "Torvet")
-  // and returning null lets Strategy 6 resolve via the clustered map streets instead of jumping to a wrong town!
-  if (!hasExplicitArea && bestMatchedNeighbors === 0 && neighborHitsByName.size >= 2) {
+  // Cross-check guard: when no explicit postcode/municipality confirmed this street, check whether >= 2 distinct
+  // neighbor streets (or >= 2 rare nationwide streets with <= 2 hits each) cluster together elsewhere (<= 2.5 km)
+  // while `best` matches ZERO of those rare streets (e.g. a square "Store Torv" mapped as "Torvet" in OSM).
+  if (!hasExplicitArea && neighborHitsByName.size >= 2) {
     const groups = [...neighborHitsByName.values()];
-    let neighborsClusterElsewhere = false;
-    for (let i = 0; i < groups.length && !neighborsClusterElsewhere; i++) {
-      for (let j = i + 1; j < groups.length && !neighborsClusterElsewhere; j++) {
-        if (groups[i].some((a) => groups[j].some((b) => distMetersSimple(a, b) <= 2500))) {
-          neighborsClusterElsewhere = true;
+    const hasCluster = (grpList) => {
+      for (let i = 0; i < grpList.length; i++) {
+        for (let j = i + 1; j < grpList.length; j++) {
+          if (grpList[i].some((a) => grpList[j].some((b) => distMetersSimple(a, b) <= 2500))) return true;
         }
       }
+      return false;
+    };
+    if (bestMatchedNeighbors === 0 && hasCluster(groups)) return null;
+    const ultraRare = rareGroups.filter((g) => g.length <= 2);
+    if (ultraRare.length >= 2) {
+      const matchedRare = ultraRare.filter((g) => g.some((nh) => distMetersSimple(best, nh) <= 3500)).length;
+      if (matchedRare === 0 && hasCluster(ultraRare)) return null;
     }
-    if (neighborsClusterElsewhere) return null;
   }
 
   return best;
@@ -1954,6 +2011,27 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     ) {
       // Stray cityless 4-digit OCR number (e.g. parcel/house ID "3230") pointing outside the chosen region -> discard!
       postcode = '';
+    } else if (
+      !parsed.postcodes?.[0]?.city &&
+      !parsed.fileNameHints?.postcodes?.length &&
+      !/postnr/i.test(rawText) &&
+      parsed.streetCandidates.length >= 2
+    ) {
+      // Unlabelled, cityless 4-digit OCR number (e.g. parcel/house ID "3230"): verify at least one plan street actually exists in that postcode!
+      let matchedInPc = false;
+      for (const st of parsed.streetCandidates.slice(0, 2)) {
+        const hits = await nominatimSearchDk(`${st} ${postcode}`, 3);
+        if (hits.some((h) => h.postcode === postcode || distMetersSimple(h, pcHit) <= 8000)) {
+          matchedInPc = true;
+          break;
+        }
+      }
+      if (!matchedInPc) {
+        postcode = '';
+      } else {
+        postcodeAnchor = pcHit;
+        if (!city && pcHit.city) city = pcHit.city;
+      }
     } else {
       postcodeAnchor = pcHit;
       if (!city && pcHit.city) city = pcHit.city;
