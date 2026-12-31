@@ -9,7 +9,7 @@ import {
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20261230i';
+} from './dk-parser.js?v=20261231a';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,

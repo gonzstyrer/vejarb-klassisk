@@ -181,14 +181,55 @@ export function extractMentionedDistanceMeters(text) {
 const ROAD_SUFFIXES =
   '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|vangen|vang|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade|gr[øo]ningen)';
 
+// Standalone road-type second words in Danish directional two-word street names (e.g. "Sønder Alle", "Nørre Allé", "Store Torv", "Gl. Landevej")
+const DIR_PREFIXES = '(?:Gl\\.|Gammel|Ny|Nye|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.|Skt\\.)';
+const STANDALONE_ROAD_TYPES =
+  '(?:all[eé]en|all[eé]|boulevard|gade|gaden|landevej|ringvej|omfartsvej|hovedgade|str[æa]de|torvet|torv|pladsen|plads|parken|park|vej|vejen|vang|vangen|v[æa]nge|v[æa]nget|bro|kaj)';
+
 // Unicode-safe word boundary for Danish letters (JS \b fails before Æ/Ø/Å and clipped "Ørebrovej" -> "rebrovej"!)
 const DK_WB_START = '(?<![A-Za-zÆØÅæøå0-9])';
 const DK_WB_END = '(?![A-Za-zÆØÅæøå0-9])';
 
 const STREET_WORD_RE = new RegExp(
-  `${DK_WB_START}((?:(?:Gl\\.|Gammel|Ny|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.)\\s+)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES})${DK_WB_END}`,
+  `${DK_WB_START}((?:(?:${DIR_PREFIXES}\\s+)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES}|${DIR_PREFIXES}\\s+${STANDALONE_ROAD_TYPES}))${DK_WB_END}`,
   'gi'
 );
+
+// Official Danish postal towns whose names happen to end in weak road suffixes (-bro, -ager, -bjerg, -lund, -bæk, -holm, -dal, -høj)
+// so they are recognized as cities/places rather than outranking real street names.
+const DANISH_WEAK_SUFFIX_TOWNS = new Set([
+  'hobro',
+  'aabybro',
+  'åbybro',
+  'holstebro',
+  'bjerringbro',
+  'bækmarksbro',
+  'rødkærsbro',
+  'mariager',
+  'nørager',
+  'broager',
+  'esbjerg',
+  'vestbjerg',
+  'højbjerg',
+  'solbjerg',
+  'dronninglund',
+  'charlottenlund',
+  'albertslund',
+  'skovlund',
+  'toftlund',
+  'holbæk',
+  'vedbæk',
+  'humlebæk',
+  'hornbæk',
+  'ålbæk',
+  'aalbæk',
+  'skærbæk',
+  'hørsholm',
+  'bornholm',
+  'sindal',
+  'ishøj',
+  'brønshøj',
+]);
 
 // Case-sensitive Danish multi-word person/title streets (e.g. "Johs. Nielsens Vej", "Dr. Ingrids Vej", "Julius Poulsens Vej", "H. C. Andersens Boulevard")
 const MULTI_WORD_ROAD_RE = new RegExp(
@@ -330,18 +371,22 @@ function extractFileNameHints(fileName) {
   const postcodes = extractPostcodesWithCities(titleized, { fromFilename: true });
   for (const m of titleized.matchAll(STREET_WORD_RE)) {
     const candidate = normalizeStreetToken(m[1]);
+    if (DANISH_WEAK_SUFFIX_TOWNS.has(candidate.toLowerCase())) continue;
     if (!isLikelyNoiseStreet(candidate)) streets.push(candidate);
   }
   // Extract non-street place words from filename (e.g. "Hadsund", "Hobro", "Gatten", "Fjerritslev", "Aabybro")
   const fnStop =
     /^(?:skilteplan|afmærkning|afmaerkning|afmærkningsplan|omkørsel|omkoersel|omkørselsplan|tilladelse|spærring|spaerring|spærret|spaerret|etape|del|bilag|tegning|oversigt|trafikudmelding|rev|indsat|billede|kort|cykelløb|by|night|samt|grønt|groent|område|omraade|mellem|fra|til|og|af|ved|i|på|med|busruter|afspærring|afspaerring|pdf|png|jpg)$/i;
-  const streetSet = new Set(streets.map((s) => s.toLowerCase()));
+  const streetWordSet = new Set(
+    streets.flatMap((s) => s.toLowerCase().split(/\s+/).filter(Boolean))
+  );
+  const dirOrRoadWordRe = new RegExp(`^(?:${DIR_PREFIXES}|${STANDALONE_ROAD_TYPES})$`, 'i');
   const placeWords = [];
   for (const tok of titleized.split(/[\s,\-/–]+/)) {
     const clean = tok.replace(/^[^A-Za-zÆØÅæøå]+|[^A-Za-zÆØÅæøå]+$/g, '');
     if (clean.length < 4 || /^\d+$/.test(clean)) continue;
     if (fnStop.test(clean)) continue;
-    if (streetSet.has(clean.toLowerCase()) || STRICT_ROAD_SUFFIX_RE.test(clean)) continue;
+    if (streetWordSet.has(clean.toLowerCase()) || STRICT_ROAD_SUFFIX_RE.test(clean) || dirOrRoadWordRe.test(clean)) continue;
     placeWords.push(clean);
   }
   return { streets: [...new Set(streets)], postcodes, placeWords: [...new Set(placeWords)] };
@@ -472,16 +517,32 @@ export function parseDanishClosureText(rawText, fileName = '') {
     }
   }
 
+  const knownCitySet = new Set(DANISH_WEAK_SUFFIX_TOWNS);
+  for (const p of postcodes) {
+    if (p.city) knownCitySet.add(p.city.toLowerCase());
+  }
+  if (municipality) {
+    const mRoot = municipality.replace(/\s+kommune$/i, '').trim().toLowerCase();
+    if (mRoot.length >= 4) knownCitySet.add(mRoot);
+  }
+
   const counts = new Map();
   const addStreet = (name, weight = 1) => {
     const rawStr = String(name || '').trim();
     // Skip lowercase-initial OCR fragments clipped on the left (e.g. "ørregade", "ndvej", "gselgardvej")
     if (rawStr && /^[a-zæøå]/.test(rawStr)) return;
+    // For two-word directional matches (e.g. "Ny vej åbner" vs "Ny Vej" / "Sønder Alle"), require Capitalized 2nd word
+    if (/\s/.test(rawStr)) {
+      const parts = rawStr.split(/\s+/);
+      const lastPart = parts[parts.length - 1] || '';
+      if (/^[a-zæøå]/.test(lastPart)) return;
+    }
     const norm = normalizeStreetToken(rawStr);
     if (isLikelyNoiseStreet(norm)) return;
     const key = norm.toLowerCase();
+    const effWeight = knownCitySet.has(key) && !STRICT_ROAD_SUFFIX_RE.test(norm) ? weight * 0.05 : weight;
     const prev = counts.get(key) || { name: norm, score: 0 };
-    prev.score += weight;
+    prev.score += effWeight;
     counts.set(key, prev);
   };
 
@@ -490,7 +551,7 @@ export function parseDanishClosureText(rawText, fileName = '') {
   if (betweenStreets?.mainStreet) addStreet(betweenStreets.mainStreet, 8);
   for (const s of fnHints.streets) addStreet(s, 9);
 
-  const labelRe = /(?:spærret\s+vej|adresse|vejnavn|vej|strækning|sted|projekt|omkørsel\s*[-–:])\s*([^\n]+)/gi;
+  const labelRe = /(?:spærret\s+vej|adresse|vejnavn|vej|strækning|sted|projekt|emne\s*:|omkørsel\s*[-–:])\s*([^\n]+)/gi;
   for (const lm of filtered.matchAll(labelRe)) {
     for (const sm of lm[1].matchAll(STREET_WORD_RE)) {
       addStreet(sm[1], 5);
@@ -788,6 +849,11 @@ function danishSpellingVariants(s) {
   // Silent-d variations common in Danish road/place names (e.g. Vildsundvej <-> Vilsundvej, Guldager <-> Gulager)
   if (/ld[bcdfghjklmnpqrstvwxz]/i.test(orig)) add(orig.replace(/ld([bcdfghjklmnpqrstvwxz])/gi, 'l$1'));
   if (/nd[bcdfghjklmnpqrstvwxz]/i.test(orig)) add(orig.replace(/nd([bcdfghjklmnpqrstvwxz])/gi, 'n$1'));
+  // Accent variation for Danish "Allé" / "Alle" (e.g. "Sønder Alle" <-> "Sønder Allé")
+  if (/(?:^|\s|[a-zæøå])all[eé](?:en)?$/i.test(orig)) {
+    if (/allé(en)?$/i.test(orig)) add(orig.replace(/allé(en)?$/i, 'alle$1'));
+    else add(orig.replace(/alle(en)?$/i, 'allé$1'));
+  }
   // Common Danish street-name abbreviations (Dr. -> Dronning, Gl. -> Gammel, Sct./Skt. -> Sankt)
   if (/^Dr\.\s+/i.test(orig)) add(orig.replace(/^Dr\.\s+/i, 'Dronning '));
   if (/^Gl\.\s+/i.test(orig)) add(orig.replace(/^Gl\.\s+/i, 'Gammel '));
@@ -1072,10 +1138,11 @@ export async function lookupStreetDisambiguated(
     }
   }
 
-  if (pool.length === 1) return pool[0];
+  if (pool.length === 1 && (hasExplicitArea || neighborHitsByName.size < 2)) return pool[0];
 
   let best = pool[0];
   let bestScore = -Infinity;
+  let bestMatchedNeighbors = 0;
   for (const cand of pool) {
     let score = 0;
     if (postcode && cand.postcode === postcode) score += 14;
@@ -1133,8 +1200,27 @@ export async function lookupStreetDisambiguated(
     if (score > bestScore) {
       bestScore = score;
       best = cand;
+      bestMatchedNeighbors = matchedNeighbors.size;
     }
   }
+
+  // Cross-check guard: when no explicit postcode/municipality confirmed this street and ZERO plan neighbor streets
+  // sit near the best candidate, check whether >= 2 distinct neighbor streets cluster together elsewhere (<= 2.5 km).
+  // If so, this street name is missing/differently named in OSM in the real town (e.g. a square "Store Torv" vs "Torvet")
+  // and returning null lets Strategy 6 resolve via the clustered map streets instead of jumping to a wrong town!
+  if (!hasExplicitArea && bestMatchedNeighbors === 0 && neighborHitsByName.size >= 2) {
+    const groups = [...neighborHitsByName.values()];
+    let neighborsClusterElsewhere = false;
+    for (let i = 0; i < groups.length && !neighborsClusterElsewhere; i++) {
+      for (let j = i + 1; j < groups.length && !neighborsClusterElsewhere; j++) {
+        if (groups[i].some((a) => groups[j].some((b) => distMetersSimple(a, b) <= 2500))) {
+          neighborsClusterElsewhere = true;
+        }
+      }
+    }
+    if (neighborsClusterElsewhere) return null;
+  }
+
   return best;
 }
 

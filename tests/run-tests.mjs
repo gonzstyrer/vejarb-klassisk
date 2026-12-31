@@ -197,6 +197,20 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   assert.equal(parseDanishClosureText('Bredgade, 1072 København K').postcode, '1072', 'Ægte københavnsk postnummer med bynavn skal bevares');
   const mapPlaces = extractMapPlaceCandidates('Papirformat: A4\ndum Hemdrup Skarp Salling Lolho', 'Lundbyvej');
   assert.ok(mapPlaces.includes('Skarp Salling') && mapPlaces.includes('Hemdrup'), 'Skal udtrække landsbynavne fra kort-OCR');
+  const pHobro = parseDanishClosureText(
+    'Emne: Omkørsel Sønder Alle, 9500 Hobro pga. gravearbejder.\nArbejdet foregår i området omkring Sønder Alle, Onsildgade og Skolegade i Hobro.\nNy vej etableres ikke.',
+    'trafikudmelding_07.04.26.pdf'
+  );
+  assert.equal(pHobro.primaryStreet, 'Sønder Alle', 'To-ords retningsvej (Sønder Alle) skal genkendes og slå bynavnet Hobro');
+  assert.equal(pHobro.postcode, '9500');
+  assert.equal(pHobro.city, 'Hobro');
+  assert.ok(!pHobro.streetCandidates.includes('Ny vej'), 'Prosa som "Ny vej" med lille v må ikke genkendes som vejnavn');
+  const pAabybro = parseDanishClosureText('Spærring ved Østergade', 'Skilteplan_Aabybro_Østergade.pdf');
+  assert.equal(pAabybro.primaryStreet, 'Østergade', 'Byen Aabybro i filnavn må ikke overskygge vejnavnet Østergade');
+  assert.equal(pAabybro.city, 'Aabybro', 'Byen Aabybro i filnavn skal registreres som by');
+  const pStoreTorv = parseDanishClosureText('Nørregade\nSøvej', 'Afmærkning_Store_Torv_mellem_Torvet_1_og_Store_Torv_2.pdf');
+  assert.equal(pStoreTorv.primaryStreet, 'Store Torv');
+  assert.equal(pStoreTorv.city, '', 'Enkeltord fra flersproget/flerords-vejnavn som "Store" må ikke lække ind som bynavn');
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {
