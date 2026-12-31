@@ -393,12 +393,30 @@ export async function extractPdfRedVectorPaths(pdfPage, pdfjsLib) {
 
   let ctm = [1, 0, 0, 1, 0, 0];
   let strokeRgb = [0, 0, 0];
+  let fillRgb = [0, 0, 0];
   const stack = [];
   let currentPath = [];
   const redPaths = [];
 
-  const flushPath = () => {
-    if (currentPath.length >= 2 && isClosureRedRgb(strokeRgb[0], strokeRgb[1], strokeRgb[2])) {
+  const parseRgbArgs = (args) => {
+    if (!Array.isArray(args) || !args.length) return null;
+    if (typeof args[0] === 'string' && args[0].startsWith('#') && args[0].length === 7) {
+      return [
+        parseInt(args[0].slice(1, 3), 16),
+        parseInt(args[0].slice(3, 5), 16),
+        parseInt(args[0].slice(5, 7), 16),
+      ];
+    }
+    if (args.length >= 3 && typeof args[0] === 'number') {
+      const [r, g, b] = args;
+      const scale = r <= 1 && g <= 1 && b <= 1 ? 255 : 1;
+      return [Math.round(r * scale), Math.round(g * scale), Math.round(b * scale)];
+    }
+    return null;
+  };
+
+  const flushPath = (rgb = strokeRgb) => {
+    if (currentPath.length >= 2 && isClosureRedRgb(rgb[0], rgb[1], rgb[2])) {
       // Transform PDF points into normalized viewport coordinates [0..1, 0..1]
       const vpPts = currentPath.map(([px, py]) => {
         const [ux, uy] = applyMat(ctm, px, py);
@@ -422,28 +440,36 @@ export async function extractPdfRedVectorPaths(pdfPage, pdfjsLib) {
     currentPath = [];
   };
 
+  const isStrokePaint = (op) =>
+    op === OPS.stroke ||
+    op === OPS.closeStroke ||
+    op === OPS.fillStroke ||
+    op === OPS.eoFillStroke ||
+    op === OPS.closeFillStroke ||
+    op === OPS.closeEOFillStroke;
+
+  const isFillPaint = (op) => op === OPS.fill || op === OPS.eoFill;
+
   for (let i = 0; i < fnArr.length; i++) {
     const fn = fnArr[i];
     const args = argsArr[i];
     if (fn === OPS.save) {
-      stack.push({ ctm: [...ctm], strokeRgb: [...strokeRgb] });
+      stack.push({ ctm: [...ctm], strokeRgb: [...strokeRgb], fillRgb: [...fillRgb] });
     } else if (fn === OPS.restore) {
       const prev = stack.pop();
       if (prev) {
         ctm = prev.ctm;
         strokeRgb = prev.strokeRgb;
+        fillRgb = prev.fillRgb;
       }
     } else if (fn === OPS.transform && Array.isArray(args) && args.length === 6) {
       ctm = mulMat(ctm, args);
-    } else if (fn === OPS.setStrokeRGBColor && Array.isArray(args) && args.length >= 3) {
-      // pdf.js v4 passes either CSS '#rrggbb' or 0..255 or 0..1 floats
-      const [r, g, b] = args;
-      if (typeof r === 'string' && r.startsWith('#') && r.length === 7) {
-        strokeRgb = [parseInt(r.slice(1, 3), 16), parseInt(r.slice(3, 5), 16), parseInt(r.slice(5, 7), 16)];
-      } else {
-        const scale = r <= 1 && g <= 1 && b <= 1 ? 255 : 1;
-        strokeRgb = [Math.round(r * scale), Math.round(g * scale), Math.round(b * scale)];
-      }
+    } else if (fn === OPS.setStrokeRGBColor) {
+      const rgb = parseRgbArgs(args);
+      if (rgb) strokeRgb = rgb;
+    } else if (fn === OPS.setFillRGBColor) {
+      const rgb = parseRgbArgs(args);
+      if (rgb) fillRgb = rgb;
     } else if (fn === OPS.setStrokeCMYKColor && Array.isArray(args) && args.length >= 4) {
       const [c, m, y, k] = args;
       strokeRgb = [
@@ -451,31 +477,78 @@ export async function extractPdfRedVectorPaths(pdfPage, pdfjsLib) {
         Math.round(255 * (1 - m) * (1 - k)),
         Math.round(255 * (1 - y) * (1 - k)),
       ];
+    } else if (fn === OPS.setFillCMYKColor && Array.isArray(args) && args.length >= 4) {
+      const [c, m, y, k] = args;
+      fillRgb = [
+        Math.round(255 * (1 - c) * (1 - k)),
+        Math.round(255 * (1 - m) * (1 - k)),
+        Math.round(255 * (1 - y) * (1 - k)),
+      ];
     } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
-      const subOps = args[0] || [];
-      const coords = args[1] || [];
-      let ci = 0;
-      for (const sop of subOps) {
-        if (sop === OPS.moveTo) {
-          if (currentPath.length >= 2) flushPath();
-          currentPath = [[coords[ci], coords[ci + 1]]];
-          ci += 2;
-        } else if (sop === OPS.lineTo) {
-          currentPath.push([coords[ci], coords[ci + 1]]);
-          ci += 2;
-        } else if (sop === OPS.curveTo) {
-          currentPath.push([coords[ci + 4], coords[ci + 5]]);
-          ci += 6;
-        } else if (sop === OPS.curveTo2 || sop === OPS.curveTo3) {
-          currentPath.push([coords[ci + 2], coords[ci + 3]]);
-          ci += 4;
-        } else if (sop === OPS.rectangle) {
-          ci += 4;
+      if (typeof args[0] === 'number') {
+        // pdf.js v4 packed DrawOPS format: args = [paintOp, [Float32Array], minMax]
+        const paintOp = args[0];
+        const buf = Array.isArray(args[1]) ? args[1][0] : args[1];
+        const paintRgb = isStrokePaint(paintOp) ? strokeRgb : isFillPaint(paintOp) ? fillRgb : null;
+        if (paintRgb && buf && typeof buf.length === 'number') {
+          let ci = 0;
+          currentPath = [];
+          while (ci < buf.length) {
+            const cmd = buf[ci++];
+            if (cmd === 0) {
+              // moveTo(x, y)
+              if (currentPath.length >= 2) flushPath(paintRgb);
+              currentPath = [[buf[ci], buf[ci + 1]]];
+              ci += 2;
+            } else if (cmd === 1) {
+              // lineTo(x, y)
+              currentPath.push([buf[ci], buf[ci + 1]]);
+              ci += 2;
+            } else if (cmd === 2) {
+              // curveTo(x1, y1, x2, y2, x3, y3)
+              currentPath.push([buf[ci + 4], buf[ci + 5]]);
+              ci += 6;
+            } else if (cmd === 3) {
+              // quadraticCurveTo(x1, y1, x2, y2)
+              currentPath.push([buf[ci + 2], buf[ci + 3]]);
+              ci += 4;
+            } else if (cmd === 4) {
+              // closePath
+              if (currentPath.length >= 2) flushPath(paintRgb);
+            } else {
+              break;
+            }
+          }
+          if (currentPath.length >= 2) flushPath(paintRgb);
+          currentPath = [];
+        }
+      } else if (Array.isArray(args[0])) {
+        // Legacy pdf.js v2/v3 format: args = [subOps[], coords[]]
+        const subOps = args[0];
+        const coords = args[1] || [];
+        let ci = 0;
+        for (const sop of subOps) {
+          if (sop === OPS.moveTo) {
+            if (currentPath.length >= 2) flushPath(strokeRgb);
+            currentPath = [[coords[ci], coords[ci + 1]]];
+            ci += 2;
+          } else if (sop === OPS.lineTo) {
+            currentPath.push([coords[ci], coords[ci + 1]]);
+            ci += 2;
+          } else if (sop === OPS.curveTo) {
+            currentPath.push([coords[ci + 4], coords[ci + 5]]);
+            ci += 6;
+          } else if (sop === OPS.curveTo2 || sop === OPS.curveTo3) {
+            currentPath.push([coords[ci + 2], coords[ci + 3]]);
+            ci += 4;
+          } else if (sop === OPS.rectangle) {
+            ci += 4;
+          }
         }
       }
-    } else if (fn === OPS.stroke || fn === OPS.closeStroke || fn === OPS.fillStroke || fn === OPS.eoFillStroke) {
-      flushPath();
-    } else if (fn === OPS.endPath || fn === OPS.fill || fn === OPS.eoFill) {
+    } else if (isStrokePaint(fn)) {
+      flushPath(strokeRgb);
+    } else if (fn === OPS.endPath || isFillPaint(fn)) {
       currentPath = [];
     }
   }

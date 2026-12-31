@@ -22,6 +22,7 @@ import {
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
+  geoPdfControlPairs,
   cleanOcrText,
   TITLE_BLOCK_CROPS,
   MAP_OCR_TILES,
@@ -30,7 +31,13 @@ import {
   applyWhiteAnchoredContrast,
   extractOcrMapLabelsFromBlocks,
 } from '../doc-extract.js';
-import { computeHelmertTransform, selectBestAutoTransform, projectClosureThroughTransform } from '../geo-overlay.js';
+import {
+  computeHelmertTransform,
+  computeAffineTransform,
+  planToLatLon,
+  selectBestAutoTransform,
+  projectClosureThroughTransform,
+} from '../geo-overlay.js';
 import { extractPdfRedVectorPaths, detectClosureFeaturesFromImageData } from '../cv-detect.js';
 import {
   normalizeCaseRecord,
@@ -393,8 +400,25 @@ async function runSingleCase(rec, matchedFile) {
     pred.city = parsed.city;
     pred.municipality = parsed.municipality;
 
+    let geoTf = null;
+    let geoCenter = null;
+    const pageAspect =
+      textInfo.pageWidth && textInfo.pageHeight ? textInfo.pageWidth / textInfo.pageHeight : 1;
+    if (geoPdf?.isGeoPdf && page) {
+      const pairs = geoPdfControlPairs(geoPdf, page.view);
+      if (pairs.length >= 2) {
+        geoTf =
+          pairs.length >= 3
+            ? computeAffineTransform(pairs)
+            : computeHelmertTransform(pairs[0].planPt, pairs[1].planPt, pairs[0].geoPt, pairs[1].geoPt, { aspect: pageAspect });
+        if (geoTf) {
+          geoCenter = planToLatLon(geoTf, 0.5, 0.5) || geoPdf.center;
+        }
+      }
+    }
+
     if (!OFFLINE) {
-      const resolved = await resolveClosureWithOpenGeo(parsed, { regionId: REGION });
+      const resolved = await resolveClosureWithOpenGeo(parsed, { regionId: REGION, geoAnchor: geoCenter });
       pred.method = resolved.method;
       pred.primaryStreet = resolved.primaryStreet || pred.primaryStreet;
       pred.postcode = resolved.postcode || pred.postcode;
@@ -406,7 +430,6 @@ async function runSingleCase(rec, matchedFile) {
       }
 
       const ensureCvForProjection = async () => {
-        if (redVectors.length > 0) return { redVectors, redSegments: [], o45Candidates: [] };
         if (!cachedCv && page) {
           try {
             const { canvas, ctx } = await renderPdfPageToCanvas(page, 1400);
@@ -423,11 +446,13 @@ async function runSingleCase(rec, matchedFile) {
         };
       };
 
-      const applyProjectedCv = async (proj, labelSuffix) => {
+      const applyProjectedCv = async (proj, labelSuffix, { maxSnapDistM = 260 } = {}) => {
         if (!proj?.center) return false;
         const roadCands = [resolved.primaryStreet, ...(parsed.streetCandidates || [])].filter(Boolean);
-        const snapped = roadCands.length ? await snapCoordToNamedRoadOsm(proj.center, roadCands, 350) : null;
-        if (snapped && snapped.distFromCoordM <= 260) {
+        const snapped = roadCands.length
+          ? await snapCoordToNamedRoadOsm(proj.center, roadCands, Math.max(180, maxSnapDistM + 60), { maxSnapM: maxSnapDistM })
+          : null;
+        if (snapped && snapped.distFromCoordM <= maxSnapDistM) {
           pred.center = { lat: snapped.lat, lon: snapped.lon };
           pred.autoSegments =
             Array.isArray(snapped.segment) && snapped.segment.length >= 2
@@ -444,21 +469,13 @@ async function runSingleCase(rec, matchedFile) {
 
       const allMapLabels = [...(textInfo.mapLabels || []), ...ocrMapLabels];
 
-      if (geoPdf?.isGeoPdf && geoPdf.corners.length >= 2 && geoPdf.lpts.length >= 2) {
-        const gTf = computeHelmertTransform(
-          geoPdf.lpts[0],
-          geoPdf.lpts[2] || geoPdf.lpts[1],
-          geoPdf.corners[0],
-          geoPdf.corners[2] || geoPdf.corners[1]
-        );
-        if (gTf) {
-          pred.autoOverlayLabel = 'GeoPDF';
-          const cvFeats = await ensureCvForProjection();
-          const proj = projectClosureThroughTransform(gTf, cvFeats, { anchorCenter: geoPdf.center || resolved.center });
-          if (!(await applyProjectedCv(proj, 'GeoPDF-CV')) && geoPdf.center) {
-            pred.center = geoPdf.center;
-            pred.method = pred.method ? `${pred.method} + GeoPDF` : 'Automatisk GeoPDF';
-          }
+      if (geoTf) {
+        pred.autoOverlayLabel = 'GeoPDF';
+        const cvFeats = await ensureCvForProjection();
+        const proj = projectClosureThroughTransform(geoTf, cvFeats, { anchorCenter: geoCenter || resolved.center });
+        if (!(await applyProjectedCv(proj, 'GeoPDF-CV', { maxSnapDistM: 90 })) && !resolved.center && geoCenter) {
+          pred.center = geoCenter;
+          pred.method = pred.method ? `${pred.method} + GeoPDF` : 'Automatisk GeoPDF';
         }
       } else if (allMapLabels.length >= 2 && resolved.center) {
         try {
@@ -466,7 +483,7 @@ async function runSingleCase(rec, matchedFile) {
             municipality: resolved.municipality,
             postcode: resolved.postcode,
           });
-          const autoTf = selectBestAutoTransform(matched);
+          const autoTf = selectBestAutoTransform(matched, { aspect: pageAspect });
           if (autoTf) {
             pred.autoOverlayLabel = autoTf.matchedPair.join(' + ');
             // When 3+ map labels verify the overlay geometry and no high-confidence location/line was already found,

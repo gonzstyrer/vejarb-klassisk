@@ -13,20 +13,22 @@ import {
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
+  geoPdfControlPairs,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261230i';
+} from './doc-extract.js?v=20261231b';
 import {
   computeHelmertTransform,
+  computeAffineTransform,
   planToLatLon,
   getPlanCornerLatLons,
   selectBestAutoTransform,
   projectClosureThroughTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261230f';
+} from './geo-overlay.js?v=20261231c';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
-} from './cv-detect.js?v=20261230b';
+} from './cv-detect.js?v=20261231b';
 import {
   polyLengthM,
   trimOsrmRouteToPreferredRoad,
@@ -1320,10 +1322,30 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
     const parsed = parseDanishClosureText(combinedText, active?.fileName || '');
     state.lastParsed = parsed;
 
+    let geoTf = null;
+    let geoAnchor = null;
+    const pageAspect =
+      active?.textInfo?.pageWidth && active?.textInfo?.pageHeight
+        ? active.textInfo.pageWidth / active.textInfo.pageHeight
+        : active?.canvas?.width && active?.canvas?.height
+          ? active.canvas.width / active.canvas.height
+          : 1;
+    if (active?.geoPdf?.isGeoPdf) {
+      const pairs = geoPdfControlPairs(active.geoPdf, active.pdfPage?.view);
+      if (pairs.length >= 2) {
+        geoTf =
+          pairs.length >= 3
+            ? computeAffineTransform(pairs)
+            : computeHelmertTransform(pairs[0].planPt, pairs[1].planPt, pairs[0].geoPt, pairs[1].geoPt, { aspect: pageAspect });
+        if (geoTf) geoAnchor = planToLatLon(geoTf, 0.5, 0.5) || active.geoPdf.center;
+      }
+    }
+
     // Step D: OpenStreetMap (Photon + Nominatim + Overpass) resolution with postcode/municipality/region triangulation
     const resolved = await resolveClosureWithOpenGeo(parsed, {
       onProgress: (m) => setStatus(m),
       regionId: getPreferredRegion(),
+      geoAnchor,
     });
     state.lastResolved = resolved;
 
@@ -1345,23 +1367,15 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
       setCenter(resolved.center.lat, resolved.center.lon, zoom);
     }
 
-    if (active?.geoPdf?.isGeoPdf && active.geoPdf.corners.length >= 2 && active.geoPdf.lpts.length >= 2) {
-      const gTf = computeHelmertTransform(
-        active.geoPdf.lpts[0],
-        active.geoPdf.lpts[2] || active.geoPdf.lpts[1],
-        active.geoPdf.corners[0],
-        active.geoPdf.corners[2] || active.geoPdf.corners[1]
-      );
-      if (gTf) {
-        autoOverlayLabel = 'Automatisk GeoPDF';
-        if (!resolved.center && active.geoPdf.center) {
-          resolved.center = active.geoPdf.center;
-          resolved.method = 'Automatisk GeoPDF';
-          resolved.confidence = 'high';
-          setCenter(active.geoPdf.center.lat, active.geoPdf.center.lon, 15);
-        }
-        activatePlanOverlay(gTf, autoOverlayLabel, { autoProjectCv: true });
+    if (geoTf) {
+      autoOverlayLabel = 'Automatisk GeoPDF';
+      if (!resolved.center && geoAnchor) {
+        resolved.center = geoAnchor;
+        resolved.method = 'Automatisk GeoPDF';
+        resolved.confidence = 'high';
+        setCenter(geoAnchor.lat, geoAnchor.lon, 15);
       }
+      activatePlanOverlay(geoTf, autoOverlayLabel, { autoProjectCv: true });
     } else if (active?.textInfo?.mapLabels?.length >= 2 && resolved.center) {
       setStatus('Prøver automatisk kort-georeferering ud fra by- og vejnavne på PDF-kortet...');
       try {
@@ -1369,7 +1383,7 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
           municipality: resolved.municipality,
           postcode: resolved.postcode,
         });
-        const autoTf = selectBestAutoTransform(matched);
+        const autoTf = selectBestAutoTransform(matched, { aspect: pageAspect });
         if (autoTf) {
           autoOverlayLabel = `Automatisk kortmatch (${autoTf.matchedPair.join(' + ')})`;
           activatePlanOverlay(autoTf, autoOverlayLabel, {

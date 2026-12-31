@@ -28,9 +28,12 @@ export function mercatorToLatLon(mx, my) {
  * @param {{lat:number, lon:number}} g1 - Matching geographic point 1
  * @param {{lat:number, lon:number}} g2 - Matching geographic point 2
  */
-export function computeHelmertTransform(p1, p2, g1, g2) {
+export function computeHelmertTransform(p1, p2, g1, g2, { aspect = 1 } = {}) {
   if (!p1 || !p2 || !g1 || !g2) return null;
-  const dx = Number(p2.x) - Number(p1.x);
+  const effAspect = Number.isFinite(aspect) && aspect > 0.1 && aspect < 10 ? aspect : 1;
+  const x1 = Number(p1.x) * effAspect;
+  const x2 = Number(p2.x) * effAspect;
+  const dx = x2 - x1;
   const dy = Number(p2.y) - Number(p1.y);
   const denom = dx * dx + dy * dy;
   if (!Number.isFinite(denom) || denom < 1e-6) return null;
@@ -48,21 +51,28 @@ export function computeHelmertTransform(p1, p2, g1, g2) {
   const mapDistSq = dX * dX + dY * dY;
   if (!Number.isFinite(mapDistSq) || mapDistSq < 100) return null; // < 10 m apart is too close
 
-  // Solve:
-  //   a*dx - b*dy = dX
-  //   b*dx + a*dy = dY
-  const a = (dX * dx + dY * dy) / denom;
+  // Solve isotropic Helmert in aspect-corrected space (x_iso = x * aspect, y_iso = y):
+  //   aIso*dx - b*dy = dX
+  //   b*dx + aIso*dy = dY
+  const aIso = (dX * dx + dY * dy) / denom;
   const b = (dY * dx - dX * dy) / denom;
-  const tx = X1 - (a * p1.x - b * p1.y);
-  const ty = Y1 - (b * p1.x + a * p1.y);
+  const a = aIso * effAspect;
+  const c = b * effAspect;
+  const d = aIso;
+  const tx = X1 - (a * Number(p1.x) - b * Number(p1.y));
+  const ty = Y1 - (c * Number(p1.x) + d * Number(p1.y));
 
-  const scaleMPerUnit = Math.hypot(a, b);
-  const rotationRad = Math.atan2(b, a);
+  const scaleMPerUnit = Math.hypot(aIso, b) * Math.max(1, effAspect);
+  const rotationRad = Math.atan2(b, aIso);
   const rotationDeg = (((rotationRad * 180) / Math.PI) % 360 + 360) % 360;
 
   return {
+    kind: 'helmert',
+    aspect: effAspect,
     a,
     b,
+    c,
+    d,
     tx,
     ty,
     scaleMPerUnit,
@@ -77,20 +87,37 @@ export function computeHelmertTransform(p1, p2, g1, g2) {
 
 export function planToLatLon(transform, x, y) {
   if (!transform) return null;
-  const X = transform.a * x - transform.b * y + transform.tx;
-  const Y = transform.b * x + transform.a * y + transform.ty;
+  let X, Y;
+  if (transform.kind === 'affine') {
+    X = transform.a * x + transform.b * y + transform.tx;
+    Y = transform.c * x + transform.d * y + transform.ty;
+  } else {
+    const c = Number.isFinite(transform.c) ? transform.c : transform.b;
+    const d = Number.isFinite(transform.d) ? transform.d : transform.a;
+    X = transform.a * x - transform.b * y + transform.tx;
+    Y = c * x + d * y + transform.ty;
+  }
   return mercatorToLatLon(X, -Y);
 }
 
 export function latLonToPlan(transform, lat, lon) {
   if (!transform) return null;
-  const det = transform.a * transform.a + transform.b * transform.b;
-  if (det < 1e-12) return null;
   const m = latLonToMercator(lat, lon);
   const X = m.x - transform.tx;
   const Y = -m.y - transform.ty;
-  const x = (transform.a * X + transform.b * Y) / det;
-  const y = (-transform.b * X + transform.a * Y) / det;
+  if (transform.kind === 'affine') {
+    const det = transform.a * transform.d - transform.b * transform.c;
+    if (Math.abs(det) < 1e-12) return null;
+    const x = (transform.d * X - transform.b * Y) / det;
+    const y = (-transform.c * X + transform.a * Y) / det;
+    return { x, y };
+  }
+  const c = Number.isFinite(transform.c) ? transform.c : transform.b;
+  const d = Number.isFinite(transform.d) ? transform.d : transform.a;
+  const det = transform.a * d + transform.b * c;
+  if (Math.abs(det) < 1e-12) return null;
+  const x = (d * X + transform.b * Y) / det;
+  const y = (-c * X + transform.a * Y) / det;
   return { x, y };
 }
 
@@ -104,17 +131,95 @@ export function getPlanCornerLatLons(transform, width = 1, height = 1) {
   };
 }
 
+// Exact 2D Affine transform (least-squares over 3+ control pairs) for ISO 32000-2 GeoPDFs:
+// handles arbitrary page aspect ratio, rotation, BBox offset, and projection shear with < 1 m accuracy!
+export function computeAffineTransform(pairs) {
+  if (!Array.isArray(pairs) || pairs.length < 3) return null;
+  const n = pairs.length;
+  let sxx = 0, sxy = 0, sx = 0, syy = 0, sy = 0;
+  let bxX = 0, byX = 0, b1X = 0;
+  let bxY = 0, byY = 0, b1Y = 0;
+  for (const p of pairs) {
+    const x = Number(p.planPt.x);
+    const y = Number(p.planPt.y);
+    const m = latLonToMercator(p.geoPt.lat, p.geoPt.lon);
+    const X = m.x;
+    const Y = -m.y;
+    sxx += x * x;
+    sxy += x * y;
+    sx += x;
+    syy += y * y;
+    sy += y;
+    bxX += x * X;
+    byX += y * X;
+    b1X += X;
+    bxY += x * Y;
+    byY += y * Y;
+    b1Y += Y;
+  }
+  const solve3 = (r0, r1, r2) => {
+    const M = [
+      [sxx, sxy, sx, r0],
+      [sxy, syy, sy, r1],
+      [sx, sy, n, r2],
+    ];
+    for (let col = 0; col < 3; col++) {
+      let pivot = col;
+      for (let row = col + 1; row < 3; row++) {
+        if (Math.abs(M[row][col]) > Math.abs(M[pivot][col])) pivot = row;
+      }
+      if (Math.abs(M[pivot][col]) < 1e-12) return null;
+      [M[col], M[pivot]] = [M[pivot], M[col]];
+      const div = M[col][col];
+      for (let k = col; k < 4; k++) M[col][k] /= div;
+      for (let row = 0; row < 3; row++) {
+        if (row === col) continue;
+        const f = M[row][col];
+        for (let k = col; k < 4; k++) M[row][k] -= f * M[col][k];
+      }
+    }
+    return [M[0][3], M[1][3], M[2][3]];
+  };
+  const solX = solve3(bxX, byX, b1X);
+  const solY = solve3(bxY, byY, b1Y);
+  if (!solX || !solY) return null;
+  const [a, b, tx] = solX;
+  const [c, d, ty] = solY;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-6) return null;
+  const scaleMPerUnit = Math.hypot(a, c);
+  const rotationRad = Math.atan2(c, a);
+  const rotationDeg = (((rotationRad * 180) / Math.PI) % 360 + 360) % 360;
+  return {
+    kind: 'affine',
+    a,
+    b,
+    c,
+    d,
+    tx,
+    ty,
+    scaleMPerUnit,
+    rotationRad,
+    rotationDeg: Number(rotationDeg.toFixed(2)),
+    p1: { ...pairs[0].planPt },
+    p2: { ...pairs[1].planPt },
+    g1: { ...pairs[0].geoPt },
+    g2: { ...pairs[1].geoPt },
+  };
+}
+
 // Closed-form least-squares 2D Helmert (similarity) transform over N >= 2 inlier pairs { planPt:{x,y}, geoPt:{lat,lon} }
 // Minimizes sum of squared Mercator residuals globally without distortion/shear, averaging out individual street-midpoint noise!
-export function computeHelmertLeastSquares(pairs) {
+export function computeHelmertLeastSquares(pairs, { aspect = 1 } = {}) {
   if (!Array.isArray(pairs) || pairs.length < 2) return null;
+  const effAspect = Number.isFinite(aspect) && aspect > 0.1 && aspect < 10 ? aspect : 1;
   if (pairs.length === 2) {
-    return computeHelmertTransform(pairs[0].planPt, pairs[1].planPt, pairs[0].geoPt, pairs[1].geoPt);
+    return computeHelmertTransform(pairs[0].planPt, pairs[1].planPt, pairs[0].geoPt, pairs[1].geoPt, { aspect: effAspect });
   }
   const n = pairs.length;
   const pts = pairs.map((p) => {
     const m = latLonToMercator(p.geoPt.lat, p.geoPt.lon);
-    return { x: Number(p.planPt.x), y: Number(p.planPt.y), X: m.x, Y: -m.y };
+    return { x: Number(p.planPt.x) * effAspect, y: Number(p.planPt.y), X: m.x, Y: -m.y };
   });
   let mx = 0, my = 0, mX = 0, mY = 0;
   for (const p of pts) {
@@ -139,17 +244,24 @@ export function computeHelmertLeastSquares(pairs) {
     numB += u * V - v * U;
   }
   if (!Number.isFinite(denom) || denom < 1e-6) return null;
-  const a = numA / denom;
+  const aIso = numA / denom;
   const b = numB / denom;
-  const tx = mX - (a * mx - b * my);
-  const ty = mY - (b * mx + a * my);
-  const scaleMPerUnit = Math.hypot(a, b);
+  const a = aIso * effAspect;
+  const c = b * effAspect;
+  const d = aIso;
+  const tx = mX - (aIso * mx - b * my);
+  const ty = mY - (b * mx + aIso * my);
+  const scaleMPerUnit = Math.hypot(aIso, b) * Math.max(1, effAspect);
   if (!Number.isFinite(scaleMPerUnit) || scaleMPerUnit < 10) return null;
-  const rotationRad = Math.atan2(b, a);
+  const rotationRad = Math.atan2(b, aIso);
   const rotationDeg = (((rotationRad * 180) / Math.PI) % 360 + 360) % 360;
   return {
+    kind: 'helmert',
+    aspect: effAspect,
     a,
     b,
+    c,
+    d,
     tx,
     ty,
     scaleMPerUnit,
@@ -163,8 +275,9 @@ export function computeHelmertLeastSquares(pairs) {
 }
 
 // Pick the best consistent Helmert transform from 2+ matched map labels (RANSAC seed + least-squares refit over all inliers)
-export function selectBestAutoTransform(matchedLabels) {
+export function selectBestAutoTransform(matchedLabels, { aspect = 1 } = {}) {
   if (!Array.isArray(matchedLabels) || matchedLabels.length < 2) return null;
+  const effAspect = Number.isFinite(aspect) && aspect > 0.1 && aspect < 10 ? aspect : 1;
   let bestTf = null;
   let bestScore = -Infinity;
 
@@ -172,9 +285,9 @@ export function selectBestAutoTransform(matchedLabels) {
     for (let j = i + 1; j < matchedLabels.length; j++) {
       const a = matchedLabels[i];
       const b = matchedLabels[j];
-      const planDist = Math.hypot(b.planPt.x - a.planPt.x, b.planPt.y - a.planPt.y);
+      const planDist = Math.hypot((b.planPt.x - a.planPt.x) * effAspect, b.planPt.y - a.planPt.y);
       if (planDist < 0.16) continue;
-      const tf = computeHelmertTransform(a.planPt, b.planPt, a.geoPt, b.geoPt);
+      const tf = computeHelmertTransform(a.planPt, b.planPt, a.geoPt, b.geoPt, { aspect: effAspect });
       if (!tf) continue;
       // Reject unrealistic scale (map width < 120 m or > 40 km)
       if (tf.scaleMPerUnit < 120 || tf.scaleMPerUnit > 40000) continue;
@@ -207,7 +320,7 @@ export function selectBestAutoTransform(matchedLabels) {
 
       if (score > bestScore) {
         bestScore = score;
-        const refined = inlierSet.length >= 3 ? computeHelmertLeastSquares(inlierSet) || tf : tf;
+        const refined = inlierSet.length >= 3 ? computeHelmertLeastSquares(inlierSet, { aspect: effAspect }) || tf : tf;
         bestTf = { ...refined, matchedPair: [a.text, b.text], verifiedInliers: inlierSet.length - 2 };
       }
     }
@@ -233,7 +346,13 @@ export function projectClosureThroughTransform(
   { anchorCenter = null, maxDistFromAnchorM = 4000 } = {}
 ) {
   if (!tf) return null;
-  const inMapFrame = (nx, ny) => nx >= 0.06 && nx <= 0.86 && ny >= 0.11 && ny <= 0.87;
+  // Exclude standard CAD margin / top-left legend ("Signaturforklaring") and bottom-right title/legend ("Signaturer") boxes
+  const inMapFrame = (nx, ny) => {
+    if (nx < 0.05 || nx > 0.88 || ny < 0.08 || ny > 0.89) return false;
+    if (nx > 0.79 && ny > 0.48) return false;
+    if (nx < 0.23 && ny < 0.22) return false;
+    return true;
+  };
 
   const projectSegList = (list) => {
     const out = [];
@@ -257,16 +376,21 @@ export function projectClosureThroughTransform(
         lenM += haversineMeters(geoPts[i - 1], geoPts[i]);
       }
       if (lenM < 12 || lenM > 4500) continue;
+      const endToEndM = haversineMeters(geoPts[0], geoPts[geoPts.length - 1]);
+      const isClosedLoop = endToEndM < lenM * 0.22;
       const mid = geoPts[Math.floor(geoPts.length / 2)];
       if (anchorCenter && haversineMeters(mid, anchorCenter) > maxDistFromAnchorM) continue;
       out.push({
         coords: geoPts.map((p) => [p.lat, p.lon]),
         mid,
         lenM,
+        isClosedLoop,
         weight: (seg.pixelCount || lenM) + lenM * 2,
       });
     }
-    return out.sort((a, b) => b.weight - a.weight);
+    const open = out.filter((s) => !s.isClosedLoop);
+    const chosen = open.length ? open : out;
+    return chosen.sort((a, b) => b.weight - a.weight);
   };
 
   let projected = projectSegList(redVectors);
@@ -294,10 +418,9 @@ export function projectClosureThroughTransform(
       if (kept.length >= 3) break;
       if (haversineMeters(primary.mid, s.mid) <= 600) kept.push(s);
     }
-    const avgLat = kept.reduce((acc, s) => acc + s.mid.lat, 0) / kept.length;
-    const avgLon = kept.reduce((acc, s) => acc + s.mid.lon, 0) / kept.length;
+    // Place center directly on the strongest closure line (never pulled off-road into empty space between separate segments)
     return {
-      center: { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)) },
+      center: { lat: Number(primary.mid.lat.toFixed(6)), lon: Number(primary.mid.lon.toFixed(6)) },
       segments: kept.map((s) => s.coords),
       source,
     };

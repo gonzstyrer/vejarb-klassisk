@@ -18,12 +18,13 @@ import {
   findOsmIntersection,
   setGeoCacheHooks,
 } from '../dk-parser.js';
-import { extractGeoPdfFromBytes, reconstructPdfTextRuns, applyWhiteAnchoredContrast, unrotateCropPointToPage } from '../doc-extract.js';
+import { extractGeoPdfFromBytes, geoPdfControlPairs, reconstructPdfTextRuns, applyWhiteAnchoredContrast, unrotateCropPointToPage } from '../doc-extract.js';
 import {
   latLonToMercator,
   mercatorToLatLon,
   computeHelmertTransform,
   computeHelmertLeastSquares,
+  computeAffineTransform,
   planToLatLon,
   latLonToPlan,
   getPlanCornerLatLons,
@@ -211,6 +212,12 @@ await test('parseDanishClosureText håndterer husnumre, mellem-tværveje, omkør
   const pStoreTorv = parseDanishClosureText('Nørregade\nSøvej', 'Afmærkning_Store_Torv_mellem_Torvet_1_og_Store_Torv_2.pdf');
   assert.equal(pStoreTorv.primaryStreet, 'Store Torv');
   assert.equal(pStoreTorv.city, '', 'Enkeltord fra flersproget/flerords-vejnavn som "Store" må ikke lække ind som bynavn');
+  const pSdr = parseDanishClosureText('Randersvej/SDR.Ringvej 100 m100 m #1 1 : 5000\nRandersvej, Sønder Ringvej er spærret', 'randersvej.pdf');
+  assert.equal(pSdr.singleHouseNumber, null, 'Målestokstekst "100 m100 m" må ikke fejlfortolkes som husnummer 100');
+  assert.ok(
+    pSdr.junctions.some(([a, b]) => a === 'Randersvej' && /Sdr\. Ringvej/i.test(b)),
+    'Skal fange kryds med forkortelse uden mellemrum som "Randersvej/SDR.Ringvej"'
+  );
 });
 
 await test('snapCoordToNamedRoadOsm projekterer kortcentrum ind på nærmeste vejlinje via GeoJSON', async () => {
@@ -347,6 +354,19 @@ await test('computeHelmertTransform håndterer 0°, 90° og 37° rotation med < 
   ]);
   const lsMid = planToLatLon(lsTf, 0.5, 0.5);
   assert.ok(lsMid && Math.abs(lsMid.lat - gMid.lat) < 0.0001 && Math.abs(lsMid.lon - gMid.lon) < 0.0001, 'Mindste-kvadraters Helmert-fit skal ramme centrum præcist');
+  // Case 5: Affine transform on non-square landscape GeoPDF (aspect ~ 1.8:1) preserves exact corners & midpoint
+  const gNW = mercatorToLatLon(centerM.x - 900, centerM.y + 500);
+  const gNE = mercatorToLatLon(centerM.x + 900, centerM.y + 500);
+  const gSE = mercatorToLatLon(centerM.x + 900, centerM.y - 500);
+  const gSW = mercatorToLatLon(centerM.x - 900, centerM.y - 500);
+  const affTf = computeAffineTransform([
+    { planPt: { x: 0, y: 0 }, geoPt: gNW },
+    { planPt: { x: 1, y: 0 }, geoPt: gNE },
+    { planPt: { x: 1, y: 1 }, geoPt: gSE },
+    { planPt: { x: 0, y: 1 }, geoPt: gSW },
+  ]);
+  const affMid = planToLatLon(affTf, 0.5, 0.5);
+  assert.ok(affMid && Math.abs(affMid.lat - gMid.lat) < 1e-4 && Math.abs(affMid.lon - gMid.lon) < 1e-4, 'Affin GeoPDF-transform på bredformat skal ramme eksakt centrum');
 });
 
 await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele danske vejnavne', () => {
@@ -383,12 +403,16 @@ await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele 
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {
   const fakeGeoPdf = Buffer.from(
-    '%PDF-1.7\n1 0 obj\n<< /Type /Viewport /Measure << /Type /Measure /Subtype /GEO /GPTS [57.04 9.91 57.04 9.93 57.06 9.93 57.06 9.91] /LPTS [0 0 0 1 1 1 1 0] >> >>\nendobj\n%%EOF',
+    '%PDF-1.7\n1 0 obj\n<< /Type /Viewport /BBox [0 0 1000 500] /Measure << /Type /Measure /Subtype /GEO /GPTS [57.04 9.91 57.04 9.93 57.06 9.93 57.06 9.91] /LPTS [0 0 1 0 1 1 0 1] >> >>\nendobj\n%%EOF',
     'latin1'
   );
   const geo = extractGeoPdfFromBytes(fakeGeoPdf.buffer.slice(fakeGeoPdf.byteOffset, fakeGeoPdf.byteOffset + fakeGeoPdf.byteLength));
   assert.ok(geo?.isGeoPdf && geo.corners.length === 4);
   assert.ok(Math.abs(geo.center.lat - 57.05) < 0.001 && Math.abs(geo.center.lon - 9.92) < 0.001);
+  const pairs = geoPdfControlPairs(geo, [0, 0, 1000, 500]);
+  assert.equal(pairs.length, 4);
+  assert.equal(pairs[0].planPt.y, 1, 'PDF LPTS y=0 (bund) skal vendes til canvas ny=1 (bund)');
+  assert.equal(pairs[2].planPt.y, 0, 'PDF LPTS y=1 (top) skal vendes til canvas ny=0 (top)');
 
   const plainPdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF', 'latin1');
   assert.equal(extractGeoPdfFromBytes(plainPdf.buffer.slice(plainPdf.byteOffset, plainPdf.byteOffset + plainPdf.byteLength)), null);

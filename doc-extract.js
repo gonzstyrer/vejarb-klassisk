@@ -151,12 +151,12 @@ export async function extractPdfTextWithLayout(pdfPage) {
   };
 }
 
-// Parse ISO 32000-2 GeoPDF /VP + /Measure + /GPTS + /LPTS georeferencing from raw PDF bytes (if embedded)
+// Parse ISO 32000-2 GeoPDF /VP + /BBox + /Measure + /GPTS + /LPTS georeferencing from raw PDF bytes (if embedded)
 export function extractGeoPdfFromBytes(arrayBuffer) {
   if (!arrayBuffer || arrayBuffer.byteLength < 64) return null;
   // Scan ASCII representation (Latin-1 preserves byte offsets without throwing on binary streams)
   const bytes = new Uint8Array(arrayBuffer);
-  // Limit scan to first 3 MB + last 1 MB to stay fast on large orthophoto PDFs
+  // Limit scan to first 2.5 MB + last 1 MB to stay fast on large orthophoto PDFs
   const decodeSlice = (start, end) => {
     let out = '';
     const chunk = 32768;
@@ -181,6 +181,19 @@ export function extractGeoPdfFromBytes(arrayBuffer) {
   const lNums = lptsMatch
     ? (lptsMatch[1].match(/-?\d+(?:\.\d+)?/g) || []).map(Number).filter(Number.isFinite)
     : [0, 0, 0, 1, 1, 1, 1, 0];
+
+  // Extract Viewport /BBox [x1 y1 x2 y2] near /VP or /Viewport (defines where LPTS [0..1] sits on the PDF page)
+  let bbox = null;
+  const vpCtxIdx = gptsMatch.index || 0;
+  const nearWindow = text.slice(Math.max(0, vpCtxIdx - 2500), Math.min(text.length, vpCtxIdx + 500));
+  const bboxMatches = [...nearWindow.matchAll(/\/BBox\s*\[\s*([^\]]+)\]/g)];
+  for (let i = bboxMatches.length - 1; i >= 0; i--) {
+    const bNums = (bboxMatches[i][1].match(/-?\d+(?:\.\d+)?/g) || []).map(Number).filter(Number.isFinite);
+    if (bNums.length === 4 && Math.abs(bNums[2] - bNums[0]) > 10 && Math.abs(bNums[3] - bNums[1]) > 10) {
+      bbox = bNums;
+      break;
+    }
+  }
 
   const corners = [];
   for (let i = 0; i < gNums.length; i += 2) {
@@ -210,8 +223,39 @@ export function extractGeoPdfFromBytes(arrayBuffer) {
     isGeoPdf: true,
     corners,
     lpts,
+    bbox,
     center: { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)) },
   };
+}
+
+// Convert GeoPDF /LPTS + /BBox + pageViewBox [vx1, vy1, vx2, vy2] into top-down canvas normalized (nx, ny) pairs
+// per ISO 32000-2 (PDF Y goes bottom-up, canvas/HTML Y goes top-down!).
+export function geoPdfControlPairs(geoPdf, pageViewBox = null) {
+  if (!geoPdf?.isGeoPdf || !Array.isArray(geoPdf.corners) || !Array.isArray(geoPdf.lpts)) return [];
+  const n = Math.min(geoPdf.corners.length, geoPdf.lpts.length);
+  if (n < 2) return [];
+  const bbox = Array.isArray(geoPdf.bbox) && geoPdf.bbox.length === 4 ? geoPdf.bbox : null;
+  const vb =
+    Array.isArray(pageViewBox) && pageViewBox.length === 4 && pageViewBox[2] > pageViewBox[0] && pageViewBox[3] > pageViewBox[1]
+      ? pageViewBox
+      : null;
+
+  const pairs = [];
+  for (let i = 0; i < n; i++) {
+    const { x: lx, y: ly } = geoPdf.lpts[i];
+    let nx, ny;
+    if (bbox && vb) {
+      const px = bbox[0] + lx * (bbox[2] - bbox[0]);
+      const py = bbox[1] + ly * (bbox[3] - bbox[1]);
+      nx = (px - vb[0]) / (vb[2] - vb[0]);
+      ny = (vb[3] - py) / (vb[3] - vb[1]);
+    } else {
+      nx = lx;
+      ny = 1 - ly;
+    }
+    pairs.push({ planPt: { x: nx, y: ny }, geoPt: geoPdf.corners[i] });
+  }
+  return pairs;
 }
 
 // Clean classic OCR noise lines (keeps lines with real Danish letters/digits, drops pure punctuation/garbage)

@@ -181,8 +181,8 @@ export function extractMentionedDistanceMeters(text) {
 const ROAD_SUFFIXES =
   '(?:vej|vejen|gade|gaden|all[eé]|all[eé]en|v[æa]nget|v[æa]nge|vangen|vang|toften|toft|stien|sti|torv|torvet|plads|pladsen|bakken|bakke|parken|park|boulevard|str[æa]de|gyde|marken|mark|engen|eng|lunden|lund|skovvej|h[øo]j|have|haven|k[æa]r|dal|dalen|holm|holmen|ager|bjerg|b[æa]k|mose|krog|krogen|huse|byvej|landevej|hovedgade|ringvej|omfartsvej|bro|kaj|s[øo]vej|m[øo]llevej|kirkevej|skolevej|stationsvej|jernbanegade|gr[øo]ningen)';
 
-// Standalone road-type second words in Danish directional two-word street names (e.g. "Sønder Alle", "Nørre Allé", "Store Torv", "Gl. Landevej")
-const DIR_PREFIXES = '(?:Gl\\.|Gammel|Ny|Nye|Nørre|Sønder|Øster|Vester|Store|Lille|Sankt|Sct\\.|Skt\\.)';
+// Standalone road-type second words in Danish directional two-word street names (e.g. "Sønder Alle", "Nørre Allé", "Store Torv", "Gl. Landevej", "Sdr. Ringvej")
+const DIR_PREFIXES = '(?:Gl\\.|Gammel|Ny|Nye|Nørre|Nordre|Ndr\\.|Sønder|Søndre|Sdr\\.|Øster|Østre|Vester|Vestre|Store|Lille|Sankt|Sct\\.|Skt\\.)';
 const STANDALONE_ROAD_TYPES =
   '(?:all[eé]en|all[eé]|boulevard|gade|gaden|landevej|ringvej|omfartsvej|hovedgade|str[æa]de|torvet|torv|pladsen|plads|parken|park|vej|vejen|vang|vangen|v[æa]nge|v[æa]nget|bro|kaj)';
 
@@ -191,7 +191,7 @@ const DK_WB_START = '(?<![A-Za-zÆØÅæøå0-9])';
 const DK_WB_END = '(?![A-Za-zÆØÅæøå0-9])';
 
 const STREET_WORD_RE = new RegExp(
-  `${DK_WB_START}((?:(?:${DIR_PREFIXES}\\s+)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES}|${DIR_PREFIXES}\\s+${STANDALONE_ROAD_TYPES}))${DK_WB_END}`,
+  `${DK_WB_START}((?:(?:${DIR_PREFIXES}\\s*)?(?:[A-ZÆØÅ][a-zæøåéüö\\-]{1,28}|[A-ZÆØÅ]{2,28})${ROAD_SUFFIXES}|${DIR_PREFIXES}\\s*${STANDALONE_ROAD_TYPES}))${DK_WB_END}`,
   'gi'
 );
 
@@ -272,13 +272,15 @@ const NOISE_STREET_WORDS = new Set([
 ]);
 
 function normalizeStreetToken(s) {
-  const raw = String(s || '')
+  let raw = String(s || '')
     .replace(/\s+/g, ' ')
     .replace(/^[.,;:\-–—\s]+|[.,;:\-–—\s]+$/g, '')
+    // Insert missing space after Danish directional/title abbreviations like "SDR.Ringvej" -> "Sdr. Ringvej"
+    .replace(/\b(Gl|Sdr|Ndr|Sct|Skt|Dr)\.([A-ZÆØÅa-zæøå])/gi, (_, abbr, ch) => `${abbr[0].toUpperCase()}${abbr.slice(1).toLowerCase()}. ${ch}`)
     .trim();
   // Convert ALL-CAPS title-block street names (e.g. "LYNGBRO", "VILDSUNDVEJ") to Title Case
   if (raw && raw === raw.toUpperCase() && /[A-ZÆØÅ]{3,}/.test(raw)) {
-    return raw.toLowerCase().replace(/(^|[\s-])([a-zæøå])/g, (_, sep, ch) => sep + ch.toUpperCase());
+    raw = raw.toLowerCase().replace(/(^|[\s-])([a-zæøå])/g, (_, sep, ch) => sep + ch.toUpperCase());
   }
   return raw;
 }
@@ -455,7 +457,8 @@ export function parseDanishClosureText(rawText, fileName = '') {
 
   let singleHouseNumber = null;
   if (!houseNumberRange) {
-    const singleRe = new RegExp(`(${STREET_WORD_RE.source})\\s+(?:nr\\.?\\s*)?(\\d{1,3}[A-Za-z]?)(?!\\d)(?!\\s*(?:km|m\\b|meter|%|kr))`, 'i');
+    // Reject distance/scale tokens like "100 m", "100 m100 m", "500m", "2 km"
+    const singleRe = new RegExp(`(${STREET_WORD_RE.source})\\s+(?:nr\\.?\\s*)?(\\d{1,3}[A-Za-z]?)(?!\\d)(?!\\s*(?:km|m(?:\\b|\\d)|meter|%|kr))`, 'i');
     const ms = filtered.match(singleRe);
     if (ms && !isLikelyNoiseStreet(ms[1])) {
       singleHouseNumber = {
@@ -854,10 +857,26 @@ function danishSpellingVariants(s) {
     if (/allé(en)?$/i.test(orig)) add(orig.replace(/allé(en)?$/i, 'alle$1'));
     else add(orig.replace(/alle(en)?$/i, 'allé$1'));
   }
-  // Common Danish street-name abbreviations (Dr. -> Dronning, Gl. -> Gammel, Sct./Skt. -> Sankt)
+  // Common Danish street-name abbreviations & directional adjective inflections
   if (/^Dr\.\s+/i.test(orig)) add(orig.replace(/^Dr\.\s+/i, 'Dronning '));
   if (/^Gl\.\s+/i.test(orig)) add(orig.replace(/^Gl\.\s+/i, 'Gammel '));
   if (/^S[ck]t\.\s+/i.test(orig)) add(orig.replace(/^S[ck]t\.\s+/i, 'Sankt '));
+  if (/^Sdr\.\s+/i.test(orig)) {
+    add(orig.replace(/^Sdr\.\s+/i, 'Søndre '));
+    add(orig.replace(/^Sdr\.\s+/i, 'Sønder '));
+  }
+  if (/^Ndr\.\s+/i.test(orig)) {
+    add(orig.replace(/^Ndr\.\s+/i, 'Nordre '));
+    add(orig.replace(/^Ndr\.\s+/i, 'Nørre '));
+  }
+  if (/^Sønder\s+/i.test(orig)) add(orig.replace(/^Sønder\s+/i, 'Søndre '));
+  if (/^Søndre\s+/i.test(orig)) add(orig.replace(/^Søndre\s+/i, 'Sønder '));
+  if (/^Nørre\s+/i.test(orig)) add(orig.replace(/^Nørre\s+/i, 'Nordre '));
+  if (/^Nordre\s+/i.test(orig)) add(orig.replace(/^Nordre\s+/i, 'Nørre '));
+  if (/^Øster\s+/i.test(orig)) add(orig.replace(/^Øster\s+/i, 'Østre '));
+  if (/^Østre\s+/i.test(orig)) add(orig.replace(/^Østre\s+/i, 'Øster '));
+  if (/^Vester\s+/i.test(orig)) add(orig.replace(/^Vester\s+/i, 'Vestre '));
+  if (/^Vestre\s+/i.test(orig)) add(orig.replace(/^Vestre\s+/i, 'Vester '));
   return out;
 }
 
@@ -1543,7 +1562,7 @@ function closestPointBetweenPolylines(polysA, polysB, maxDistM = 55) {
 
 // Snap an embedded map-center coordinate (e.g. from plan title block) onto the closest matching named road
 // via Nominatim bounded GeoJSON geometry, and extract a road-following segment along that road.
-export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radiusM = 450) {
+export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radiusM = 450, { maxSnapM = 320 } = {}) {
   if (!coord || !Number.isFinite(coord.lat) || !Number.isFinite(coord.lon)) return null;
   const wanted = [...new Set((streetCandidates || []).map((s) => normalizeStreetToken(s)).filter((s) => s.length >= 4))].slice(0, 3);
   if (!wanted.length) return null;
@@ -1555,7 +1574,7 @@ export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radi
     if (!feats.length) continue;
     const allPolys = feats.flatMap((f) => f.polylines);
     const hit = closestPointOnPolylines(coord, allPolys);
-    if (!hit || hit.distM > 320) continue;
+    if (!hit || hit.distM > maxSnapM) continue;
     const score = hit.distM + rank * 45;
     if (score < bestScore) {
       bestScore = score;
@@ -1578,21 +1597,38 @@ export async function findOsmIntersection(streetA, streetB, nearLat, nearLon, ra
   const b = normalizeStreetToken(streetB);
   if (!a || !b || !Number.isFinite(nearLat) || !Number.isFinite(nearLon)) return null;
 
-  // Primary path: Nominatim bounded GeoJSON polylines with dedupe=0 and tight road-A bbox for road-B
+  // Primary path: Nominatim bounded GeoJSON polylines with dedupe=0 and bidirectional tight-bbox re-query
+  // (critical when road A is a long rural highway with >30 OSM segments so limit=30 stops before the town junction!)
   const anchor = { lat: nearLat, lon: nearLon };
   const geoRadius = Math.min(radiusM, 7500);
   const featsA = await nominatimRoadGeometriesNear(a, anchor, geoRadius, 30, { dedupe: false });
   if (featsA.length) {
     const polysA = featsA.flatMap((f) => f.polylines);
     const tightBox = viewboxFromPolylines(polysA, 500);
-    const featsB = tightBox
+    let featsB = tightBox
       ? await nominatimRoadGeometriesInViewbox(b, tightBox, 30, { dedupe: false })
       : await nominatimRoadGeometriesNear(b, anchor, geoRadius, 30, { dedupe: false });
+    if (!featsB.length) {
+      featsB = await nominatimRoadGeometriesNear(b, anchor, geoRadius, 30, { dedupe: false });
+    }
     if (featsB.length) {
       const polysB = featsB.flatMap((f) => f.polylines);
-      const cross = closestPointBetweenPolylines(polysA, polysB, 55);
+      let cross = closestPointBetweenPolylines(polysA, polysB, 55);
+      let usedPolysA = polysA;
+      // If road A was truncated by limit=30 before reaching road B, re-query road A tightly around road B!
+      if (!cross) {
+        const tightBoxB = viewboxFromPolylines(polysB, 500);
+        if (tightBoxB) {
+          const featsA2 = await nominatimRoadGeometriesInViewbox(a, tightBoxB, 30, { dedupe: false });
+          if (featsA2.length) {
+            const polysA2 = featsA2.flatMap((f) => f.polylines);
+            cross = closestPointBetweenPolylines(polysA2, polysB, 55);
+            if (cross) usedPolysA = polysA2;
+          }
+        }
+      }
       if (cross) {
-        const projA = closestPointOnPolylines(cross.pt, polysA);
+        const projA = closestPointOnPolylines(cross.pt, usedPolysA);
         const crossSegment = projA ? buildSegmentFromProjection(projA, 35) : null;
         return {
           lat: cross.pt.lat,
@@ -1832,14 +1868,48 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
 
 // --- Full deterministic location resolution pipeline (zero AI, zero paid keys, zero 401 DAWA) ---
 
-export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId = 'dk' } = {}) {
+// Fetch driving road geometry between two endpoints via public OSRM (cached via fetchJsonSafe, graceful fallback)
+async function routeRoadPolylineOsrm(pA, pB) {
+  if (!pA || !pB) return null;
+  const directM = distMetersSimple(pA, pB);
+  if (directM < 80 || directM > 12000) return null;
+  const url = `https://router.project-osrm.org/route/v1/driving/${pA.lon.toFixed(6)},${pA.lat.toFixed(6)};${pB.lon.toFixed(6)},${pB.lat.toFixed(6)}?overview=full&geometries=geojson`;
+  const data = await fetchJsonSafe(url, 5000);
+  const route = data?.routes?.[0];
+  const coords = route?.geometry?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  // Reject huge detours (> 2.4x straight-line distance) that mean the road is disconnected
+  if (Number(route.distance || 0) > directM * 2.4 + 400) return null;
+  const pts = coords.map(([lon, lat]) => [Number(lat.toFixed(6)), Number(lon.toFixed(6))]);
+  // Find arc-length midpoint along the actual curved road!
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) {
+    cum.push(cum[i - 1] + distMetersSimple({ lat: pts[i - 1][0], lon: pts[i - 1][1] }, { lat: pts[i][0], lon: pts[i][1] }));
+  }
+  const half = cum[cum.length - 1] / 2;
+  let mid = { lat: pts[Math.floor(pts.length / 2)][0], lon: pts[Math.floor(pts.length / 2)][1] };
+  for (let i = 1; i < pts.length; i++) {
+    if (cum[i] >= half) {
+      const segLen = Math.max(1e-6, cum[i] - cum[i - 1]);
+      const t = (half - cum[i - 1]) / segLen;
+      mid = {
+        lat: Number((pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t).toFixed(6)),
+        lon: Number((pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t).toFixed(6)),
+      };
+      break;
+    }
+  }
+  return { pts, mid };
+}
+
+export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId = 'dk', geoAnchor = null } = {}) {
   const report = (msg) => {
     if (typeof onProgress === 'function') onProgress(msg);
   };
 
   let postcode = parsed.postcode || '';
   let city = parsed.city || '';
-  const municipality = parsed.municipality || '';
+  let municipality = parsed.municipality || '';
   const primaryStreet = parsed.primaryStreet || '';
   const rawText = parsed.rawText || '';
 
@@ -1849,6 +1919,11 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
     report(`Slår kommune "${municipality}" op i OpenStreetMap...`);
     const mHits = await photonSearchDk(`${municipality} Danmark`, 3);
     muniAnchor = mHits[0] || (await nominatimSearchDk(`${municipality}, Danmark`, 3))[0] || null;
+    // If a verified GeoPDF anchor disagrees with a copy-pasted CAD title-block municipality (> 45 km away), trust the GeoPDF!
+    if (geoAnchor && muniAnchor && distMetersSimple(muniAnchor, geoAnchor) > 45000) {
+      muniAnchor = null;
+      municipality = '';
+    }
   }
 
   // Resolve postcode anchor strictly when postcode is given (verifies the 4-digit number is an actual Danish postcode!)
@@ -1864,14 +1939,28 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
       // 4-digit number (e.g. 9306, 1688, 3710) is NOT a valid Danish postcode in OSM -> discard so it never hijacks lookup!
       postcode = '';
       if (parsed.postcodes?.[0]?.city && city === parsed.postcodes[0].city) city = '';
+    } else if (geoAnchor && distMetersSimple(pcHit, geoAnchor) > 35000) {
+      postcode = '';
+      city = '';
     } else if (muniAnchor && distMetersSimple(pcHit, muniAnchor) > 65000) {
       // Cross-check failed: 4-digit number is > 65 km from named municipality (e.g. municipal road code) -> discard!
       postcode = '';
       city = '';
+    } else if (
+      regionId !== 'dk' &&
+      !parsed.postcodes?.[0]?.city &&
+      !parsed.fileNameHints?.postcodes?.length &&
+      !isPointInRegion(pcHit, regionId)
+    ) {
+      // Stray cityless 4-digit OCR number (e.g. parcel/house ID "3230") pointing outside the chosen region -> discard!
+      postcode = '';
     } else {
       postcodeAnchor = pcHit;
       if (!city && pcHit.city) city = pcHit.city;
     }
+  }
+  if (!postcodeAnchor && geoAnchor) {
+    postcodeAnchor = { lat: geoAnchor.lat, lon: geoAnchor.lon, postcode: '', city: '', label: 'GeoPDF' };
   }
 
   const result = {
@@ -2111,14 +2200,25 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
           result.primaryStreet = mainRoadName;
           result.postcode = sc.postcode || postcode;
           result.city = sc.city || city;
-          result.endpoints = [
-            [crossHits[0].lat, crossHits[0].lon],
-            [crossHits[1].lat, crossHits[1].lon],
-          ];
-          result.center = {
+          const routed = await routeRoadPolylineOsrm(crossHits[0], crossHits[1]);
+          result.endpoints = routed
+            ? routed.pts
+            : [
+                [crossHits[0].lat, crossHits[0].lon],
+                [crossHits[1].lat, crossHits[1].lon],
+              ];
+          let roadMid = routed?.mid || {
             lat: Number(((crossHits[0].lat + crossHits[1].lat) / 2).toFixed(6)),
             lon: Number(((crossHits[0].lon + crossHits[1].lon) / 2).toFixed(6)),
           };
+          if (!routed && spanM >= 150) {
+            const snapLim = Math.min(1400, Math.round(spanM * 0.65));
+            const snapMid = await snapCoordToNamedRoadOsm(roadMid, [mainRoadName], snapLim, { maxSnapM: snapLim });
+            if (snapMid && snapMid.distFromCoordM <= Math.max(900, spanM * 0.5)) {
+              roadMid = { lat: snapMid.lat, lon: snapMid.lon };
+            }
+          }
+          result.center = roadMid;
           result.labels = [crossHits[0].label, crossHits[1].label];
           return result;
         }
