@@ -1823,12 +1823,22 @@ export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radi
   let best = null;
   let bestScore = Infinity;
   for (let rank = 0; rank < wanted.length; rank++) {
-    const feats = await nominatimRoadGeometriesNear(wanted[rank], coord, radiusM);
-    if (!feats.length) continue;
-    const allPolys = feats.flatMap((f) => f.polylines);
-    const hit = closestPointOnPolylines(coord, allPolys);
+    let feats = await nominatimRoadGeometriesNear(wanted[rank], coord, radiusM);
+    let hit = feats.length ? closestPointOnPolylines(coord, feats.flatMap((f) => f.polylines)) : null;
+    // Long rural OSM ways (2-5 km) can pass right beside coord while their Nominatim centroid sits > radiusM away:
+    // retry with a wider 2.5 km fetch viewbox while keeping the exact same strict maxSnapM geometric check!
+    if ((!hit || hit.distM > maxSnapM) && radiusM < 2500) {
+      const wideFeats = await nominatimRoadGeometriesNear(wanted[rank], coord, 2500, 20, { dedupe: false });
+      if (wideFeats.length) {
+        const wideHit = closestPointOnPolylines(coord, wideFeats.flatMap((f) => f.polylines));
+        if (wideHit && (!hit || wideHit.distM < hit.distM)) {
+          feats = wideFeats;
+          hit = wideHit;
+        }
+      }
+    }
     if (!hit || hit.distM > maxSnapM) continue;
-    const score = hit.distM + rank * 45;
+    const score = hit.distM + rank * 120;
     if (score < bestScore) {
       bestScore = score;
       best = {
@@ -1839,7 +1849,7 @@ export async function snapCoordToNamedRoadOsm(coord, streetCandidates = [], radi
         segment: buildSegmentFromProjection(hit, 40),
       };
       // If rank 0 (primary street) matched right nearby, no need to burn extra API calls
-      if (rank === 0 && hit.distM <= 220) break;
+      if (rank === 0 && hit.distM <= 260) break;
     }
   }
   return best;
@@ -2097,8 +2107,8 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
           return d <= 16000 && (nm === vLow || nm.includes(vLow) || vLow.includes(nm));
         })
         .sort((a, b) => {
-          const aPlace = /village|hamlet|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
-          const bPlace = /village|hamlet|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
+          const aPlace = /village|hamlet|isolated_dwelling|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
+          const bPlace = /village|hamlet|isolated_dwelling|town|suburb|city|locality/i.test(b.type) ? 0 : 1;
           return aPlace - bPlace || distMetersSimple(a, anchorCenter) - distMetersSimple(b, anchorCenter);
         });
       if (close.length) {
@@ -2111,7 +2121,7 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
         text: c.text,
         planPt: { x: c.nx, y: c.ny },
         geoPt: { lat: bestClose.lat, lon: bestClose.lon },
-        isPlace: /village|hamlet|town|suburb|city|locality/i.test(bestClose.type),
+        isPlace: /village|hamlet|isolated_dwelling|town|suburb|city|locality/i.test(bestClose.type),
       });
     }
   }
@@ -2247,7 +2257,7 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
   const resolveSettlementDk = async (placeName, nearCenter = null) => {
     const p = normalizeStreetToken(placeName);
     if (!p || p.length < 3) return null;
-    const isSettlement = (h) => /village|hamlet|town|suburb|city|locality|administrative|quarter|neighbourhood/i.test(h.type);
+    const isSettlement = (h) => /village|hamlet|isolated_dwelling|town|suburb|city|locality|administrative|quarter|neighbourhood/i.test(h.type);
     const variants = [p, ...danishSpellingVariants(p)];
     let best = null;
     for (const v of variants) {

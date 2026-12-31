@@ -321,7 +321,12 @@ export function selectBestAutoTransform(matchedLabels, { aspect = 1 } = {}) {
       if (score > bestScore) {
         bestScore = score;
         const refined = inlierSet.length >= 3 ? computeHelmertLeastSquares(inlierSet, { aspect: effAspect }) || tf : tf;
-        bestTf = { ...refined, matchedPair: [a.text, b.text], verifiedInliers: inlierSet.length - 2 };
+        bestTf = {
+          ...refined,
+          matchedPair: [a.text, b.text],
+          verifiedInliers: inlierSet.length - 2,
+          isPlacePair: Boolean(a.isPlace && b.isPlace),
+        };
       }
     }
   }
@@ -416,9 +421,17 @@ export function projectClosureThroughTransform(
   }
 
   // When only tiny HSV-red fragments (< 4.5% of page, e.g. a red A39 warning triangle icon or copyright strip)
-  // were detected alongside 2+ genuine red/white O45 barriers, prefer the O45 barriers!
+  // were detected alongside genuine red/white O45 barrier(s), prefer the O45 barrier(s)!
+  const hasReliableO45 =
+    geoO45.length >= 2 ||
+    (geoO45.length === 1 &&
+      Array.isArray(yellowSigns) &&
+      yellowSigns.length >= 3 &&
+      (o45Candidates || []).some(
+        (x) => inMapFrame(x.nx, x.ny) && x.nx >= 0.18 && x.nx <= 0.8 && x.ny >= 0.18 && x.ny <= 0.8
+      ));
   const hsvTooTinyVsO45 =
-    source === 'hsv-red-line' && geoO45.length >= 2 && projected.length > 0 && projected[0].planLen < 0.045;
+    source === 'hsv-red-line' && hasReliableO45 && projected.length > 0 && projected[0].planLen < 0.045;
 
   if (projected.length && !hsvTooTinyVsO45) {
     // Keep top closure segments that belong to the same work zone (within 600 m of the strongest segment)

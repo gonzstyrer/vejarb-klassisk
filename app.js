@@ -10,13 +10,13 @@ import {
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20261231f';
+} from './dk-parser.js?v=20261231g';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
   geoPdfControlPairs,
   runDanishOcrOnCanvas,
-} from './doc-extract.js?v=20261231f';
+} from './doc-extract.js?v=20261231g';
 import {
   computeHelmertTransform,
   computeAffineTransform,
@@ -25,7 +25,7 @@ import {
   selectBestAutoTransform,
   projectClosureThroughTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261231f';
+} from './geo-overlay.js?v=20261231g';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -1420,9 +1420,15 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
         if (autoTf) {
           autoOverlayLabel = `Automatisk kortmatch (${autoTf.matchedPair.join(' + ')})`;
           const isImplicitCross = resolved.method === 'OpenStreetMap kort-tværveje';
+          const isNorthUpPlacePair = Boolean(
+            autoTf.isPlacePair && (autoTf.rotationDeg <= 12 || autoTf.rotationDeg >= 348)
+          );
+          const shouldAutoProject =
+            (autoTf.verifiedInliers >= 1 && (state.closureSegments.length === 0 || isImplicitCross)) ||
+            (isNorthUpPlacePair && resolved.confidence !== 'high');
           activatePlanOverlay(autoTf, autoOverlayLabel, {
-            autoProjectCv: autoTf.verifiedInliers >= 1 && (state.closureSegments.length === 0 || isImplicitCross),
-            requireSnap: isImplicitCross && state.closureSegments.length > 0,
+            autoProjectCv: shouldAutoProject,
+            requireSnap: (isImplicitCross && state.closureSegments.length > 0) || (!autoTf.verifiedInliers && isNorthUpPlacePair),
           });
         }
       } catch {}

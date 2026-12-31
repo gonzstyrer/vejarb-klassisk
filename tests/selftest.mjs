@@ -450,7 +450,7 @@ async function runSingleCase(rec, matchedFile) {
           (!afterStd.primaryStreet || (countRealStreets(afterStd) < 3 && !hasConfirmedPc))
         ) {
           try {
-            const tileKey = `ocr_tiles_v5|${path.basename(matchedFile)}|${stat.size}`;
+            const tileKey = `ocr_tiles_v6|${path.basename(matchedFile)}|${stat.size}`;
             const tileOcr = await runNodeTiledMapOcr(page, tileKey);
             if (tileOcr?.text) {
               ocrText = [ocrText, tileOcr.text].filter(Boolean).join('\n');
@@ -579,12 +579,18 @@ async function runSingleCase(rec, matchedFile) {
           const autoTf = selectBestAutoTransform(matched, { aspect: pageAspect });
           if (autoTf) {
             pred.autoOverlayLabel = autoTf.matchedPair.join(' + ');
-            // When 3+ map labels verify the overlay geometry, project CV-detected red lines / O45 barriers through Helmert:
-            // - Always refine non-high-confidence matches
-            // - Also refine implicit map-OCR 'OpenStreetMap kort-tværveje' (which spans arbitrary map cross-streets),
-            //   requiring a clean road-snap onto the plan's road so verified lines are never degraded!
+            // When 3+ map labels verify the overlay geometry (or 2 distinct settlements form a near-north-up rural overlay),
+            // project CV-detected red lines / O45 barriers through Helmert:
+            // - Always refine non-high-confidence matches (2-settlement overlays require clean road snap!)
+            // - Also refine implicit map-OCR 'OpenStreetMap kort-tværveje' with clean road snap!
             const isImplicitCross = resolved.method === 'OpenStreetMap kort-tværveje';
-            if (autoTf.verifiedInliers >= 1 && (resolved.confidence !== 'high' || isImplicitCross)) {
+            const isNorthUpPlacePair = Boolean(
+              autoTf.isPlacePair && (autoTf.rotationDeg <= 12 || autoTf.rotationDeg >= 348)
+            );
+            const canProjectOverlay =
+              (autoTf.verifiedInliers >= 1 && (resolved.confidence !== 'high' || isImplicitCross)) ||
+              (isNorthUpPlacePair && resolved.confidence !== 'high');
+            if (canProjectOverlay) {
               const cvFeats = await ensureCvForProjection();
               const proj = projectClosureThroughTransform(autoTf, cvFeats, { anchorCenter: resolved.center });
               // Coarse rural overlays (scale > 4 km) have ~250-400 m midpoint drift -> allow wider snap onto the plan's primary road
@@ -592,7 +598,7 @@ async function runSingleCase(rec, matchedFile) {
               await applyProjectedCv(proj, 'Auto-overlay CV', {
                 maxSnapDistM: snapDist,
                 requireSnapIfFar: true,
-                requireSnap: isImplicitCross,
+                requireSnap: isImplicitCross || (!autoTf.verifiedInliers && isNorthUpPlacePair),
               });
             }
           }

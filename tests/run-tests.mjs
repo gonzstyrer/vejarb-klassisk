@@ -497,6 +497,30 @@ await test('reconstructPdfTextRuns samler roterede CAD-enkeltbogstaver til hele 
   assert.equal(rotLabels.length, 1);
   assert.equal(rotLabels[0].text, 'Ulvebakkevej');
   assert.ok(Math.abs(rotLabels[0].nx - (0.46 + 0.5 * 0.5)) < 1e-4 && Math.abs(rotLabels[0].ny - (0.47 + 0.8 * 0.45)) < 1e-4);
+  // 0° horizontal tiles also extract clean village/hamlet map labels (e.g. "Gerding Huse", "E=Fræer" -> "Fræer")
+  const placeLabels = extractOcrMapLabelsFromBlocks(
+    [
+      {
+        paragraphs: [
+          {
+            lines: [
+              { text: 'Gerding Huse', bbox: { x0: 400, x1: 600, y0: 100, y1: 140 } },
+              { text: 'E=Fræer', bbox: { x0: 100, x1: 240, y0: 500, y1: 540 } },
+            ],
+          },
+        ],
+      },
+    ],
+    { x: 0.46, y: 0.06, w: 0.5, h: 0.45 },
+    1000,
+    1000
+  );
+  assert.ok(
+    placeLabels.some((l) => l.text === 'Gerding Huse' && l.isPlaceHint) &&
+      placeLabels.some((l) => l.text === 'Fræer' && l.isPlaceHint),
+    `Skal udtrække landsbynavne som Gerding Huse og Fræer fra 0°-fliser, fik: ${JSON.stringify(placeLabels)}`
+  );
+  assert.equal(countInMapStreetLabels(placeLabels), 0, 'Landsby-hints må ikke tælle som vejnavne i Pass 4-tærsklen');
 });
 
 await test('extractGeoPdfFromBytes genkender ISO 32000-2 GeoPDF /GPTS og afviser almindelig PDF', () => {

@@ -389,12 +389,12 @@ function ensureTesseractLoaded() {
   return tesseractLoadPromise;
 }
 
-// Count unique street labels located inside the map frame (excluding bottom-right CAD title blocks and weak-suffix towns)
+// Count unique street labels located inside the map frame (excluding bottom-right CAD title blocks, weak-suffix towns, and place hints)
 export function countInMapStreetLabels(labels) {
   const names = [];
   const seen = new Set();
   for (const lb of labels || []) {
-    if (!lb?.text) continue;
+    if (!lb?.text || lb.isPlaceHint) continue;
     if (lb.nx > 0.56 && lb.ny > 0.8) continue;
     const k = String(lb.text).toLowerCase();
     if (seen.has(k)) continue;
@@ -404,7 +404,10 @@ export function countInMapStreetLabels(labels) {
   return countRealStreets({ streetCandidates: names });
 }
 
-// Extract normalized full-page (nx, ny) street-label anchors from Tesseract blocks output on a tile or rotated crop
+const OCR_PLACE_STOP_RE =
+  /^(?:papirformat|skilteplan|afmærkning|afmærkningsplan|omkørsel|omkørselsplan|spærring|spærret|arbejdsområde|arbejdskørsel|gennemkørsel|beboer|beboerkørsel|tilladt|opstilles|spærrebomme|entreprenør|signaturer|kommune|region|danmark|geodatastyrelsen|geodanmark|klimadatastyrelsen|dataforsyningen|standardkort|projekter|skilte|rediger|kontakt|hjælp|tilladelse|bilag|etape|tegning|oversigt|trafikudmelding|tidspunkt|udskrevet|målforhold|målestok|dato|indeholder|grunddata|bussen|busserne|stoppesteder|lokalbus|regionalbus|ekspresbus|bybus|powered|mapcentia)$/i;
+
+// Extract normalized full-page (nx, ny) street-label (and horizontal rural village/town) anchors from Tesseract blocks output
 export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight, rotMeta = null) {
   if (!Array.isArray(blocks) || !subWidth || !subHeight) return [];
   const tx = tile ? tile.x : 0;
@@ -420,8 +423,6 @@ export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight,
         const raw = cleanOcrText(line?.text || '');
         const bb = line?.bbox;
         if (!raw || !bb) continue;
-        const parsed = parseDanishClosureText(raw);
-        if (!parsed.streetCandidates.length) continue;
         const rcx = (bb.x0 + bb.x1) / 2;
         const rcy = (bb.y0 + bb.y1) / 2;
         let nx, ny;
@@ -435,11 +436,41 @@ export function extractOcrMapLabelsFromBlocks(blocks, tile, subWidth, subHeight,
           nx = Math.max(0, Math.min(1, tx + (rcx / subWidth) * tw));
           ny = Math.max(0, Math.min(1, ty + (rcy / subHeight) * th));
         }
-        for (const st of parsed.streetCandidates.slice(0, 2)) {
-          const key = st.toLowerCase();
-          if (seen.has(key)) continue;
-          seen.add(key);
-          labels.push({ text: st, nx: Number(nx.toFixed(5)), ny: Number(ny.toFixed(5)) });
+
+        const parsed = parseDanishClosureText(raw);
+        if (parsed.streetCandidates.length) {
+          for (const st of parsed.streetCandidates.slice(0, 2)) {
+            const key = st.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            labels.push({ text: st, nx: Number(nx.toFixed(5)), ny: Number(ny.toFixed(5)) });
+          }
+          continue;
+        }
+
+        // On 0° horizontal tiles, also capture crisp Danish village/hamlet map labels (e.g. "Gerding Huse", "Fræer", "Vester Hornum")
+        // inside the map frame so 1:15000-1:25000 rural maps without street labels can still auto-georeference!
+        if (!rotMeta && nx >= 0.04 && nx <= 0.85 && ny >= 0.04 && ny <= 0.84 && !(nx > 0.56 && ny > 0.78)) {
+          const cleaned = raw
+            .replace(/^[A-Za-z0-9]{1,2}=+\s*/, '')
+            .replace(/^[^A-Za-zÆØÅæøå]+|[^A-Za-zÆØÅæøå]+$/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const words = cleaned.split(' ').filter(Boolean);
+          if (
+            cleaned.length >= 5 &&
+            cleaned.length <= 26 &&
+            words.length >= 1 &&
+            words.length <= 2 &&
+            !/\d/.test(cleaned) &&
+            words.every((w) => /^[A-ZÆØÅ][a-zæøåéüö]{2,18}$/.test(w) && !OCR_PLACE_STOP_RE.test(w))
+          ) {
+            const key = cleaned.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              labels.push({ text: cleaned, nx: Number(nx.toFixed(5)), ny: Number(ny.toFixed(5)), isPlaceHint: true });
+            }
+          }
         }
       }
     }
