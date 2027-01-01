@@ -2493,6 +2493,9 @@ $('btn-dawa-search')?.addEventListener('click', () => runDawaSearchAutocomplete(
 // --- Bus Route Check (Ruteplan HAFAS — shared-routes.js, same setup & UI as vejarb2) ---
 async function checkBusRoutes() {
   setDrawMode('pan');
+  if (state.overlayLayer || state.overlayTransform) {
+    removePlanOverlay();
+  }
   const btn = $('btn-check-routes');
   const origLabel = btn?.textContent || '🔍 Tjek busruter mod Ruteplan';
   if (btn) {
