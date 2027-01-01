@@ -301,10 +301,11 @@
         </div>
 
         <div class="field-group">
-          <label for="df-token-input"><strong>Dataforsyningen gratis token</strong> (valgfrit — til DK Skærmkort &amp; 12,5 cm Ortofoto)</label>
-          <input id="df-token-input" type="password" placeholder="Indsæt dit gratis token fra dataforsyningen.dk..." autocomplete="off" />
+          <label for="df-token-input"><strong>Dataforsyningen / Datafordeleren gratis API-nøgle</strong> (valgfrit — til dansk kort &amp; Ortofoto)</label>
+          <input id="df-token-input" type="password" placeholder="Indsæt din gratis API-nøgle fra dataforsyningen.dk eller portal.datafordeler.dk..." autocomplete="off" />
           <p class="muted tiny-help">
-            Opret en gratis bruger på <a href="https://dataforsyningen.dk" target="_blank" rel="noopener noreferrer">dataforsyningen.dk</a> → Profil → Tokens. Tokenet gemmes kun lokalt i din browser. Uden token bruges OpenStreetMap og Esri Satellitfoto.
+            <strong>Dataforsyningen</strong> (<a href="https://auth.dataforsyningen.dk/manage/keys" target="_blank" rel="noopener noreferrer">auth.dataforsyningen.dk</a>) giver DK Forvaltningskort + danske vejnavne/husnumre oven på satellitfoto.
+            <strong>Datafordeleren</strong> (<a href="https://portal.datafordeler.dk" target="_blank" rel="noopener noreferrer">portal.datafordeler.dk</a>) giver klassisk DK Skærmkort + 12,5 cm dansk Ortofoto. Nøglen gemmes kun lokalt i din browser.
           </p>
         </div>
 
@@ -320,6 +321,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20270101b"></script>
+    <script type="module" src="app.js?v=20270101c"></script>
   </body>
 </html>

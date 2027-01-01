@@ -150,7 +150,7 @@ function extractCapabilitiesLayerNames(xml) {
   return names;
 }
 
-async function testDataforsyningenWmsTile({ url, layers, version, format, paramName, token }) {
+async function testDataforsyningenWmsTile({ url, layers, version, format, transparent = false, paramName, token }) {
   const crsKey = version === '1.3.0' ? 'CRS' : 'SRS';
   const qs = new URLSearchParams({
     SERVICE: 'WMS',
@@ -159,7 +159,7 @@ async function testDataforsyningenWmsTile({ url, layers, version, format, paramN
     LAYERS: layers,
     STYLES: '',
     FORMAT: format,
-    TRANSPARENT: 'false',
+    TRANSPARENT: transparent ? 'true' : 'false',
     WIDTH: '64',
     HEIGHT: '64',
     [crsKey]: 'EPSG:3857',
@@ -187,64 +187,134 @@ async function resolveDataforsyningenWms(mode, dfToken) {
   const cacheKey = `${mode}|${dfToken}`;
   if (dfWmsCache.has(cacheKey)) return dfWmsCache.get(cacheKey);
 
-  const format = mode === 'df-skaerm' ? 'image/png' : 'image/jpeg';
+  // Official live endpoints per Klimadatastyrelsen's QLR catalogue:
+  // - Dataforsyningen API-nøgle (auth.dataforsyningen.dk): api.dataforsyningen.dk/wms/forvaltning2 & /wms/kommunikation (?token=)
+  // - Datafordeleren API-nøgle (portal.datafordeler.dk): wms.datafordeler.dk Skærmkort & Ortofoto Forår (?apikey=)
   const candidates =
     mode === 'df-skaerm'
       ? [
-          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'dtk_skaermkort', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'topo_skaermkort', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'dtk_skaermkort', version: '1.1.1' },
-          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_daempet_DAF', layers: 'dtk_skaermkort_daempet', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/wms/dtk_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/wms/topo_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/wms/skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/topo_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/forvaltning2',
+            layers: 'Basis_kort,Vejnavne_basiskort,Husnummer,Stednavne_basiskort',
+            version: '1.3.0',
+            format: 'image/png',
+            paramName: 'token',
+            label: 'DK Forvaltningskort (Dataforsyningen)',
+          },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/forvaltning2',
+            layers: 'Basis_kort,Vejnavne_basiskort,Husnummer,Stednavne_basiskort',
+            version: '1.1.1',
+            format: 'image/png',
+            paramName: 'token',
+            label: 'DK Forvaltningskort (Dataforsyningen)',
+          },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/forvaltning2',
+            layers: 'Basis_kort',
+            version: '1.3.0',
+            format: 'image/png',
+            paramName: 'token',
+            label: 'DK Forvaltningskort (Dataforsyningen)',
+          },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/kommunikation',
+            layers: 'Kommunikation_basis',
+            version: '1.3.0',
+            format: 'image/png',
+            paramName: 'token',
+            label: 'DK Kommunikationskort (Dataforsyningen)',
+          },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/kommunikation',
+            layers: 'Kommunikation_basis',
+            version: '1.1.1',
+            format: 'image/png',
+            paramName: 'token',
+            label: 'DK Kommunikationskort (Dataforsyningen)',
+          },
+          {
+            url: 'https://wms.datafordeler.dk/Dkskaermkort/topo_skaermkort/1.0.0/wms',
+            layers: 'dtk_skaermkort',
+            version: '1.3.0',
+            format: 'image/jpeg',
+            paramName: 'apikey',
+            label: 'DK Skærmkort (Datafordeleren)',
+          },
+          {
+            url: 'https://wms.datafordeler.dk/Dkskaermkort/topo_skaermkort/1.0.0/wms',
+            layers: 'dtk_skaermkort',
+            version: '1.1.1',
+            format: 'image/jpeg',
+            paramName: 'apikey',
+            label: 'DK Skærmkort (Datafordeleren)',
+          },
         ]
       : [
-          { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar_12_5', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar', version: '1.1.1' },
-          { url: 'https://api.dataforsyningen.dk/wms/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/wms/orto_foraar', layers: 'orto_foraar_12_5', version: '1.3.0' },
-          { url: 'https://api.dataforsyningen.dk/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
+          {
+            url: 'https://wms.datafordeler.dk/GeoDanmarkOrto/orto_foraar/1.0.0/WMS',
+            layers: 'orto_foraar',
+            version: '1.3.0',
+            format: 'image/jpeg',
+            paramName: 'apikey',
+            label: '12,5 cm dansk Ortofoto (Datafordeleren)',
+          },
+          {
+            url: 'https://wms.datafordeler.dk/GeoDanmarkOrto/orto_foraar/1.0.0/WMS',
+            layers: 'orto_foraar',
+            version: '1.1.1',
+            format: 'image/jpeg',
+            paramName: 'apikey',
+            label: '12,5 cm dansk Ortofoto (Datafordeleren)',
+          },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/forvaltning2',
+            layers: 'Vejnavne_ortofoto,Husnummer_ortofoto',
+            version: '1.3.0',
+            format: 'image/png',
+            transparent: true,
+            overlayOnEsri: true,
+            paramName: 'token',
+            label: 'Esri Satellitfoto + danske vejnavne/husnumre (Dataforsyningen)',
+          },
+          {
+            url: 'https://api.dataforsyningen.dk/wms/forvaltning2',
+            layers: 'Vejnavne_ortofoto,Husnummer_ortofoto',
+            version: '1.1.1',
+            format: 'image/png',
+            transparent: true,
+            overlayOnEsri: true,
+            paramName: 'token',
+            label: 'Esri Satellitfoto + danske vejnavne/husnumre (Dataforsyningen)',
+          },
         ];
 
   let lastErr = null;
-  let paramName = 'token';
   const probedCaps = new Set();
   const blockedUrls = new Set();
+  const authFailedHosts = new Set();
 
   for (let i = 0; i < candidates.length; i++) {
     const cand = candidates[i];
-    if (blockedUrls.has(cand.url)) continue;
-    let probe = await testDataforsyningenWmsTile({ ...cand, format, paramName, token: dfToken });
+    const host = new URL(cand.url).host;
+    if (blockedUrls.has(cand.url) || authFailedHosts.has(host)) continue;
 
-    // If first endpoint rejects 'token' with 401, test 'apikey' once before failing auth
-    if (!probe.ok && probe.status === 401 && i === 0 && paramName === 'token') {
-      const alt = await testDataforsyningenWmsTile({ ...cand, format, paramName: 'apikey', token: dfToken });
-      if (alt.ok || alt.status !== 401) {
-        paramName = 'apikey';
-        probe = alt;
-      }
-    }
-
+    const probe = await testDataforsyningenWmsTile({ ...cand, token: dfToken });
     if (probe.ok) {
-      const resolved = { ok: true, ...cand, format, paramName };
+      const resolved = { ok: true, ...cand };
       dfWmsCache.set(cacheKey, resolved);
       return resolved;
     }
     lastErr = { ...probe, url: cand.url };
 
-    // On 403/404 for a specific service URL, skip duplicate layers on that same URL and try the next service URL!
-    if (probe.status === 403 || probe.status === 404) {
+    if (probe.status === 401) {
+      authFailedHosts.add(host);
+    } else if (probe.status === 403 || probe.status === 404) {
       blockedUrls.add(cand.url);
-    }
-
-    // If endpoint accepted auth (HTTP 200 XML ServiceException) but rejected layer name, inspect GetCapabilities once
-    if (probe.status === 200 && !probedCaps.has(cand.url)) {
+    } else if (probe.status === 200 && !probedCaps.has(cand.url)) {
       probedCaps.add(cand.url);
       try {
-        const capUrl = `${cand.url}?SERVICE=WMS&REQUEST=GetCapabilities&${paramName}=${encodeURIComponent(dfToken)}`;
+        const capUrl = `${cand.url}?SERVICE=WMS&REQUEST=GetCapabilities&${cand.paramName}=${encodeURIComponent(dfToken)}`;
         const capResp = await fetch(capUrl);
         if (capResp.ok) {
           const capXml = await capResp.text();
@@ -252,15 +322,12 @@ async function resolveDataforsyningenWms(mode, dfToken) {
           for (const capLayer of capLayers.slice(0, 4)) {
             if (capLayer === cand.layers) continue;
             const capProbe = await testDataforsyningenWmsTile({
-              url: cand.url,
+              ...cand,
               layers: capLayer,
-              version: cand.version,
-              format,
-              paramName,
               token: dfToken,
             });
             if (capProbe.ok) {
-              const resolved = { ok: true, url: cand.url, layers: capLayer, version: cand.version, format, paramName };
+              const resolved = { ok: true, ...cand, layers: capLayer };
               dfWmsCache.set(cacheKey, resolved);
               return resolved;
             }
@@ -268,9 +335,6 @@ async function resolveDataforsyningenWms(mode, dfToken) {
         }
       } catch {}
     }
-
-    // Only stop early on 401 (invalid/expired token); on 403 keep trying other Dataforsyningen service paths!
-    if (i === 0 && probe.status === 401) break;
   }
 
   const detail = lastErr?.error ? ` [${lastErr.error}]` : '';
@@ -279,14 +343,13 @@ async function resolveDataforsyningenWms(mode, dfToken) {
   if (lastErr?.status === 401) {
     reason = `nøglen blev afvist (HTTP 401 — tjek at hele API-nøglen er kopieret uden mellemrum, og at den ikke er udløbet)${detail}`;
   } else if (lastErr?.status === 403) {
-    reason = `adgang nægtet (HTTP 403${ep}${detail} — tjek at produktet/domænet er tilladt på API-nøglen)`;
+    reason = `adgang nægtet (HTTP 403${ep}${detail} — tjek at produktet er slået til på API-nøglen)`;
   } else if (lastErr?.status === 404) {
     reason = `tjenesten blev ikke fundet (HTTP 404${ep})${detail}`;
   } else if (lastErr?.error) {
     reason = `WMS-svar (${lastErr.status || 'fejl'}${ep}): ${lastErr.error}`;
   }
-  const fail = { ok: false, status: lastErr?.status || 0, reason };
-  return fail;
+  return { ok: false, status: lastErr?.status || 0, reason };
 }
 
 function buildBasemapLayer(mode, dfCfg = null) {
@@ -299,25 +362,27 @@ function buildBasemapLayer(mode, dfCfg = null) {
       version: dfCfg.version || '1.3.0',
       [dfCfg.paramName || 'token']: dfToken,
       maxZoom: 20,
-      attribution: '&copy; Klimadatastyrelsen / Dataforsyningen (Skærmkort, CC BY 4.0)',
+      attribution: '&copy; Klimadatastyrelsen / Dataforsyningen (CC BY 4.0)',
     });
   }
   if (mode === 'aerial') {
-    if (dfToken && dfCfg?.ok) {
-      return L.tileLayer.wms(dfCfg.url, {
-        layers: dfCfg.layers,
-        format: dfCfg.format || 'image/jpeg',
-        transparent: false,
-        version: dfCfg.version || '1.3.0',
-        [dfCfg.paramName || 'token']: dfToken,
-        maxZoom: 21,
-        attribution: '&copy; Klimadatastyrelsen / Dataforsyningen (Ortofoto, CC BY 4.0)',
-      });
-    }
-    return L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
       maxZoom: 19,
       attribution: '&copy; Esri World Imagery',
     });
+    if (dfToken && dfCfg?.ok) {
+      const dfLayer = L.tileLayer.wms(dfCfg.url, {
+        layers: dfCfg.layers,
+        format: dfCfg.format || 'image/jpeg',
+        transparent: Boolean(dfCfg.transparent),
+        version: dfCfg.version || '1.3.0',
+        [dfCfg.paramName || 'token']: dfToken,
+        maxZoom: 21,
+        attribution: '&copy; Klimadatastyrelsen / Dataforsyningen (CC BY 4.0)',
+      });
+      return dfCfg.overlayOnEsri ? L.layerGroup([esri, dfLayer]) : dfLayer;
+    }
+    return esri;
   }
   return L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19,
@@ -329,22 +394,22 @@ async function setBasemap(mode) {
   const seq = ++basemapSeq;
   const dfToken = getDataforsyningenToken();
   if (mode === 'df-skaerm' && !dfToken) {
-    setStatus('DK Skærmkort kræver et gratis token fra dataforsyningen.dk — åbner Indstillinger.', false);
+    setStatus('DK Skærmkort kræver en gratis nøgle fra dataforsyningen.dk (eller portal.datafordeler.dk) — åbner Indstillinger.', false);
     openSettingsDialog();
     return;
   }
 
   let dfCfg = null;
   if ((mode === 'df-skaerm' || mode === 'aerial') && dfToken) {
-    setStatus(`Forbinder til Dataforsyningen (${mode === 'df-skaerm' ? 'DK Skærmkort' : 'Ortofoto'})...`);
+    setStatus(`Forbinder til dansk korttjeneste (${mode === 'df-skaerm' ? 'DK Skærmkort' : 'Luftfoto / Ortofoto'})...`);
     dfCfg = await resolveDataforsyningenWms(mode, dfToken);
     if (seq !== basemapSeq) return;
     if (!dfCfg.ok) {
       if (mode === 'df-skaerm') {
-        setStatus(`Kunne ikke hente DK Skærmkort fra Dataforsyningen: ${dfCfg.reason}`, true);
+        setStatus(`Kunne ikke hente dansk kort: ${dfCfg.reason}`, true);
         return;
       }
-      setStatus(`Kunne ikke hente Dataforsyningen Ortofoto (${dfCfg.reason}) — viser Esri Satellitfoto i stedet.`, true);
+      setStatus(`Kunne ikke hente dansk Ortofoto/lag (${dfCfg.reason}) — viser Esri Satellitfoto i stedet.`, true);
     }
   }
 
@@ -356,13 +421,9 @@ async function setBasemap(mode) {
   $('btn-map-aerial')?.classList.toggle('active', mode === 'aerial');
 
   if (dfCfg?.ok) {
-    setStatus(
-      mode === 'df-skaerm'
-        ? `Viser DK Skærmkort (${dfCfg.layers}, WMS ${dfCfg.version}).`
-        : `Viser 12,5 cm dansk Ortofoto (${dfCfg.layers}, WMS ${dfCfg.version}).`
-    );
+    setStatus(`Viser ${dfCfg.label || 'dansk kort'} (WMS ${dfCfg.version}).`);
   } else if (mode === 'aerial' && !dfToken) {
-    setStatus('Viser gratis Esri Satellitfoto (indsæt gratis Dataforsyningen-token i Indstillinger for 12,5 cm dansk Ortofoto).');
+    setStatus('Viser gratis Esri Satellitfoto (indsæt gratis Dataforsyningen- eller Datafordeler-nøgle i Indstillinger).');
   }
 }
 
