@@ -194,23 +194,29 @@ async function resolveDataforsyningenWms(mode, dfToken) {
           { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'dtk_skaermkort', version: '1.3.0' },
           { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'topo_skaermkort', version: '1.3.0' },
           { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'dtk_skaermkort', version: '1.1.1' },
-          { url: 'https://api.dataforsyningen.dk/topo_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_daempet_DAF', layers: 'dtk_skaermkort_daempet', version: '1.3.0' },
           { url: 'https://api.dataforsyningen.dk/wms/dtk_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/wms/topo_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/wms/skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/topo_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
         ]
       : [
           { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar', version: '1.3.0' },
           { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar_12_5', version: '1.3.0' },
           { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar', version: '1.1.1' },
-          { url: 'https://api.dataforsyningen.dk/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
           { url: 'https://api.dataforsyningen.dk/wms/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/wms/orto_foraar', layers: 'orto_foraar_12_5', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
         ];
 
   let lastErr = null;
   let paramName = 'token';
   const probedCaps = new Set();
+  const blockedUrls = new Set();
 
   for (let i = 0; i < candidates.length; i++) {
     const cand = candidates[i];
+    if (blockedUrls.has(cand.url)) continue;
     let probe = await testDataforsyningenWmsTile({ ...cand, format, paramName, token: dfToken });
 
     // If first endpoint rejects 'token' with 401, test 'apikey' once before failing auth
@@ -228,6 +234,11 @@ async function resolveDataforsyningenWms(mode, dfToken) {
       return resolved;
     }
     lastErr = { ...probe, url: cand.url };
+
+    // On 403/404 for a specific service URL, skip duplicate layers on that same URL and try the next service URL!
+    if (probe.status === 403 || probe.status === 404) {
+      blockedUrls.add(cand.url);
+    }
 
     // If endpoint accepted auth (HTTP 200 XML ServiceException) but rejected layer name, inspect GetCapabilities once
     if (probe.status === 200 && !probedCaps.has(cand.url)) {
@@ -258,19 +269,21 @@ async function resolveDataforsyningenWms(mode, dfToken) {
       } catch {}
     }
 
-    // Stop early on hard auth failure across primary endpoint (avoid spamming 401/403)
-    if (i === 0 && (probe.status === 401 || probe.status === 403)) break;
+    // Only stop early on 401 (invalid/expired token); on 403 keep trying other Dataforsyningen service paths!
+    if (i === 0 && probe.status === 401) break;
   }
 
-  let reason = 'ukendt fejl';
+  const detail = lastErr?.error ? ` [${lastErr.error}]` : '';
+  const ep = lastErr?.url ? ` (${lastErr.url.split('/').slice(-2).join('/')})` : '';
+  let reason = `ukendt fejl${detail}`;
   if (lastErr?.status === 401) {
-    reason = 'nøglen blev afvist (HTTP 401 — tjek at hele API-nøglen er kopieret uden mellemrum, og at den ikke er udløbet)';
+    reason = `nøglen blev afvist (HTTP 401 — tjek at hele API-nøglen er kopieret uden mellemrum, og at den ikke er udløbet)${detail}`;
   } else if (lastErr?.status === 403) {
-    reason = 'adgang nægtet (HTTP 403 — tjek at Skærmkort / Ortofoto er slået til på nøglen)';
+    reason = `adgang nægtet (HTTP 403${ep}${detail} — tjek at produktet/domænet er tilladt på API-nøglen)`;
   } else if (lastErr?.status === 404) {
-    reason = 'tjenesten blev ikke fundet (HTTP 404)';
+    reason = `tjenesten blev ikke fundet (HTTP 404${ep})${detail}`;
   } else if (lastErr?.error) {
-    reason = `WMS-svar (${lastErr.status || 'fejl'}): ${lastErr.error}`;
+    reason = `WMS-svar (${lastErr.status || 'fejl'}${ep}): ${lastErr.error}`;
   }
   const fail = { ok: false, status: lastErr?.status || 0, reason };
   return fail;
