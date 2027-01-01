@@ -155,6 +155,24 @@ export function extractCoordsFromText(text) {
   return null;
 }
 
+export function extractMapScaleFromText(text) {
+  const s = String(text || '');
+  if (!s) return null;
+  // Match explicit map scale like "1 : 25000", "1:20.000", "Målforhold 1:5000", "1 : 15 000"
+  // Reject clock times like "1:30:00" or small ratios like "1:10" by requiring 250 <= denom <= 100000
+  const candidates = [];
+  for (const m of s.matchAll(/(?:målforhold|målestok|skala|scale)?[^\d]{0,6}\b1\s*[:]\s*(\d{1,3}(?:[.\s]\d{3})+|\d{3,6})(?!\s*:)/gi)) {
+    const rawNum = m[1].replace(/[.\s]/g, '');
+    const denom = Number(rawNum);
+    if (!Number.isFinite(denom) || denom < 250 || denom > 100000) continue;
+    const hasLabel = /målforhold|målestok|skala|scale/i.test(m[0]);
+    candidates.push({ denom, score: (hasLabel ? 10 : 0) + (denom % 500 === 0 || denom % 250 === 0 ? 5 : 0) });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].denom;
+}
+
 export function extractMentionedDistanceMeters(text) {
   const s = String(text || '');
   if (!s) return 0;
@@ -453,6 +471,7 @@ export function parseDanishClosureText(rawText, fileName = '') {
 
   const coords = extractCoordsFromText(original);
   const distanceMeters = extractMentionedDistanceMeters(original);
+  const mapScale = extractMapScaleFromText(original);
 
   // Prefer explicit filename postcode/city when present (avoids municipal letterhead postcodes like 9510 Arden on a Hadsund permit!)
   let postcodes = fnHints.postcodes.length ? fnHints.postcodes : extractPostcodesWithCities(filtered);
@@ -787,6 +806,7 @@ export function parseDanishClosureText(rawText, fileName = '') {
     junctions: junctions.slice(0, 6),
     detourStreets: [...new Set(detourStreets)],
     distanceMeters,
+    mapScale,
     coords,
     dates,
     fileNameHints: fnHints,
@@ -2044,12 +2064,16 @@ function buildCrossSegmentAroundPoint(pt, ways, halfSpanM = 35) {
   return [pBack, [Number(pt.lat.toFixed(6)), Number(pt.lon.toFixed(6))], pFwd];
 }
 
-// Auto-georeference a PDF map using 2+ distinct map text labels (towns/villages/streets with known (nx,ny) on page)
+// Auto-georeference a PDF map using 2+ distinct map text labels (towns/villages/short streets/intersections with known (nx,ny) on page)
 // verified against a 3rd label when available so misaligned overlays are rejected!
-export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { municipality = '', postcode = '' } = {}) {
+export async function findAnchorPairsFromPdfLabels(
+  mapLabels,
+  anchorCenter,
+  { municipality = '', postcode = '', searchRadiusM = 14000 } = {}
+) {
   if (!Array.isArray(mapLabels) || mapLabels.length < 2 || !anchorCenter) return [];
   const skipRe =
-    /^(?:stk|skt|noter|signatur|eksist|nyt|flyttet|rampe|omkørsel|omkørselsrute|arbejdsområde|arbejdskørsel|gennemkørsel|kommune|dato|proj|tegnet|kontrol|godk|rev|afmærkning|delvist|spærret|tilladt|blind|vej|uge|kl|dd|rediger|skilteplan|skilteplanen|standardkort|hjælp|kontakt|dataforsyningen|geodatastyrelsen|geodanmark|projekter|skilte|tekst|tegn|etape|papirformat)$/i;
+    /^(?:stk|skt|noter|signatur|eksist|nyt|flyttet|rampe|omkørsel|omkørselsrute|arbejdsområde|arbejdskørsel|gennemkørsel|kommune|dato|proj|tegnet|kontrol|godk|rev|afmærkning|delvist|spærret|tilladt|blind|vej|uge|kl|dd|rediger|skilteplan|skilteplanen|standardkort|hjælp|kontakt|dataforsyningen|geodatastyrelsen|geodanmark|projekter|skilte|tekst|tegn|etape|papirformat|regionalbus|lokalbus|bybus|ekspresbus|expresbus|stoppesteder|biforløb|powered|mapcentia)$/i;
 
   // Deduplicate and pick clean geographic label candidates inside the map area (avoid legend on far right/bottom)
   const seen = new Set();
@@ -2077,19 +2101,20 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
     return aRoad - bRoad;
   });
 
-  // Pick up to 10 well-separated candidates on the PDF page
+  // Pick up to 12 well-separated candidates on the PDF page
   const picked = [];
   for (const c of placeFirst) {
-    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.08)) {
+    if (picked.every((p) => Math.hypot(p.nx - c.nx, p.ny - c.ny) >= 0.07)) {
       picked.push(c);
-      if (picked.length >= 10) break;
+      if (picked.length >= 12) break;
     }
   }
   if (picked.length < 2) return [];
 
   const matched = [];
-  const dLat = 14000 / 111320;
-  const dLon = 14000 / (111320 * Math.max(0.2, Math.cos((anchorCenter.lat * Math.PI) / 180)));
+  const effRadiusM = Math.max(4000, Math.min(24000, Number(searchRadiusM) || 14000));
+  const dLat = effRadiusM / 111320;
+  const dLon = effRadiusM / (111320 * Math.max(0.2, Math.cos((anchorCenter.lat * Math.PI) / 180)));
   const anchorViewbox = [
     (anchorCenter.lon - dLon).toFixed(5),
     (anchorCenter.lat + dLat).toFixed(5),
@@ -2097,7 +2122,7 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
     (anchorCenter.lat - dLat).toFixed(5),
   ].join(',');
 
-  for (const c of picked.slice(0, 9)) {
+  for (const c of picked.slice(0, 11)) {
     const variants = [c.text, ...danishSpellingVariants(c.text)];
     let bestClose = null;
     for (const v of variants) {
@@ -2118,11 +2143,22 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
               const lon = Number(it.lon);
               if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
               const addr = it.address || {};
+              let bboxSpanM = Infinity;
+              if (Array.isArray(it.boundingbox) && it.boundingbox.length === 4) {
+                const sLat = Number(it.boundingbox[0]);
+                const nLat = Number(it.boundingbox[1]);
+                const wLon = Number(it.boundingbox[2]);
+                const eLon = Number(it.boundingbox[3]);
+                if ([sLat, nLat, wLon, eLon].every(Number.isFinite)) {
+                  bboxSpanM = distMetersSimple({ lat: sLat, lon: wLon }, { lat: nLat, lon: eLon });
+                }
+              }
               return {
                 lat: Number(lat.toFixed(6)),
                 lon: Number(lon.toFixed(6)),
                 name: addr.road || it.name || String(it.display_name || '').split(',')[0].trim(),
                 type: it.type || '',
+                bboxSpanM,
               };
             })
             .filter(Boolean)
@@ -2132,7 +2168,7 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
         .filter((h) => {
           const d = distMetersSimple(h, anchorCenter);
           const nm = String(h.name || '').toLowerCase();
-          return d <= 16000 && (nm === vLow || nm.includes(vLow) || vLow.includes(nm));
+          return d <= effRadiusM + 2000 && (nm === vLow || nm.includes(vLow) || vLow.includes(nm));
         })
         .sort((a, b) => {
           const aPlace = /village|hamlet|isolated_dwelling|town|suburb|city|locality/i.test(a.type) ? 0 : 1;
@@ -2145,12 +2181,60 @@ export async function findAnchorPairsFromPdfLabels(mapLabels, anchorCenter, { mu
       }
     }
     if (bestClose) {
+      const isPlace = /village|hamlet|isolated_dwelling|town|suburb|city|locality/i.test(bestClose.type);
+      const isShortRoad = !isPlace && bestClose.bboxSpanM <= 650;
       matched.push({
         text: c.text,
         planPt: { x: c.nx, y: c.ny },
         geoPt: { lat: bestClose.lat, lon: bestClose.lon },
-        isPlace: /village|hamlet|isolated_dwelling|town|suburb|city|locality/i.test(bestClose.type),
+        isPlace,
+        isShortRoad,
       });
+    }
+  }
+
+  // Upgrade street-label pairs sitting close together on the plan into exact OSM road intersections
+  // (pins exact coordinates on long roads where Nominatim's road midpoint can sit kilometers away!)
+  const roadAnchors = matched.filter((m) => !m.isPlace && STRICT_ROAD_SUFFIX_RE.test(m.text));
+  if (roadAnchors.length >= 2) {
+    const pairCands = [];
+    for (let i = 0; i < roadAnchors.length; i++) {
+      for (let j = i + 1; j < roadAnchors.length; j++) {
+        const pd = Math.hypot(
+          roadAnchors[i].planPt.x - roadAnchors[j].planPt.x,
+          roadAnchors[i].planPt.y - roadAnchors[j].planPt.y
+        );
+        if (pd >= 0.04 && pd <= 0.32) {
+          pairCands.push({ a: roadAnchors[i], b: roadAnchors[j], pd });
+        }
+      }
+    }
+    pairCands.sort((x, y) => x.pd - y.pd);
+    const seenIx = new Set();
+    for (const pair of pairCands.slice(0, 4)) {
+      const ix = await findOsmIntersection(
+        pair.a.text,
+        pair.b.text,
+        anchorCenter.lat,
+        anchorCenter.lon,
+        Math.min(8000, effRadiusM),
+        { skipOverpass: true }
+      );
+      if (ix) {
+        const key = `${ix.lat.toFixed(4)},${ix.lon.toFixed(4)}`;
+        if (seenIx.has(key)) continue;
+        seenIx.add(key);
+        matched.push({
+          text: `${pair.a.text} × ${pair.b.text}`,
+          planPt: {
+            x: (pair.a.planPt.x + pair.b.planPt.x) / 2,
+            y: (pair.a.planPt.y + pair.b.planPt.y) / 2,
+          },
+          geoPt: { lat: ix.lat, lon: ix.lon },
+          isPlace: false,
+          isIntersection: true,
+        });
+      }
     }
   }
 

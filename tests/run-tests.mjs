@@ -10,6 +10,7 @@ import {
   utm32ToLatLon,
   extractCoordsFromText,
   extractMentionedDistanceMeters,
+  extractMapScaleFromText,
   parseDanishClosureText,
   boostStreetsNearCvClosure,
   fixDanishOcrRoadTypos,
@@ -39,7 +40,9 @@ import {
   latLonToPlan,
   getPlanCornerLatLons,
   selectBestAutoTransform,
+  nudgeOverlayTransform,
   projectClosureThroughTransform,
+  estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
 } from '../geo-overlay.js';
 import {
@@ -647,6 +650,8 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     'btn-mode-pan',
     'btn-plan-rotate',
     'overlay-opacity',
+    'btn-nudge-left',
+    'btn-nudge-grow',
     'btn-project-cv',
     'btn-check-routes',
     'btn-export-zip',
@@ -821,6 +826,49 @@ await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gul
     mercBounds
   );
   assert.equal(negRes, null, 'Skal afvise et helt andet baggrundskort (0 falske positiver)');
+
+  // Scale-extraction & Mercator width estimation + nudge helper
+  assert.equal(extractMapScaleFromText('Powered by MapCentia 1 : 25000'), 25000);
+  assert.equal(extractMapScaleFromText('Målforhold 1:20.000 Dato 28-09-2026'), 20000);
+  assert.equal(extractMapScaleFromText('Kl. 1:30:00 og etape 1:10'), null);
+  const estW = estimatePlanMercatorWidth(25000, 1684, 56.67); // A2 = 594 mm
+  assert.ok(estW > 25000 && estW < 29000, `Forventede ~27000 m Mercator for A2 1:25000, fik ${estW}`);
+
+  const nudged = nudgeOverlayTransform(res.transform, { dxFrac: 0.02, dyFrac: -0.02, scaleFactor: 1.05 });
+  assert.ok(nudged && Math.abs(nudged.scaleMPerUnit / res.transform.scaleMPerUnit - 1.05) < 1e-4);
+
+  // 90°-rotated plan (rotate planData 90° CCW so 90° CW restores north-up!) must match at rotationDeg=90
+  const rpw = ph;
+  const rph = pw;
+  const rotPlanData = new Uint8ClampedArray(rpw * rph * 4);
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      // Original (x, y) goes to CCW-rotated (rx = y, ry = pw - 1 - x)
+      const rx = y;
+      const ry = pw - 1 - x;
+      const so = (y * pw + x) * 4;
+      const ro = (ry * rpw + rx) * 4;
+      rotPlanData[ro] = planData[so];
+      rotPlanData[ro + 1] = planData[so + 1];
+      rotPlanData[ro + 2] = planData[so + 2];
+      rotPlanData[ro + 3] = 255;
+    }
+  }
+  const rotRes = matchPlanImageToBasemap(
+    { width: rpw, height: rph, data: rotPlanData },
+    { width: bw, height: bh, data: baseData },
+    mercBounds,
+    { rotations: [0, 90, 270, 180] }
+  );
+  assert.ok(rotRes && rotRes.rotationDeg === 90, `Forventede 90°-roteret billedmatch, fik ${JSON.stringify(rotRes?.rotationDeg)}`);
+  // Physical scale guard must reject impossible scale bounds
+  const blockedScale = matchPlanImageToBasemap(
+    { width: pw, height: ph, data: planData },
+    { width: bw, height: bh, data: baseData },
+    mercBounds,
+    { minMercW: 20000, maxMercW: 30000 }
+  );
+  assert.equal(blockedScale, null, 'Skal afvise billedmatch uden for den fysiske målestok');
 });
 
 console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);

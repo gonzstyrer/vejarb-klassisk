@@ -11,7 +11,7 @@
       integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20261230c" />
+    <link rel="stylesheet" href="styles.css?v=20270101e" />
   </head>
   <body>
     <header class="topbar">
@@ -189,6 +189,16 @@
               <input id="overlay-opacity" type="range" min="10" max="100" value="62" />
               <span id="overlay-opacity-val">62%</span>
             </label>
+            <div class="overlay-nudge-row" role="group" aria-label="Finjustér overlay">
+              <span class="muted">Skub:</span>
+              <button id="btn-nudge-left" class="btn btn-secondary btn-tiny" type="button" title="Skub overlay mod vest">←</button>
+              <button id="btn-nudge-up" class="btn btn-secondary btn-tiny" type="button" title="Skub overlay mod nord">↑</button>
+              <button id="btn-nudge-down" class="btn btn-secondary btn-tiny" type="button" title="Skub overlay mod syd">↓</button>
+              <button id="btn-nudge-right" class="btn btn-secondary btn-tiny" type="button" title="Skub overlay mod øst">→</button>
+              <span class="muted overlay-nudge-sep">Skala:</span>
+              <button id="btn-nudge-shrink" class="btn btn-secondary btn-tiny" type="button" title="Gør overlay 2 % mindre">−</button>
+              <button id="btn-nudge-grow" class="btn btn-secondary btn-tiny" type="button" title="Gør overlay 2 % større">+</button>
+            </div>
             <div class="overlay-btn-row">
               <button id="btn-project-cv" class="btn btn-small btn-primary hidden" type="button">
                 ✨ Overfør fundne røde linjer til vejen
@@ -327,6 +337,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20270101d"></script>
+    <script type="module" src="app.js?v=20270101e"></script>
   </body>
 </html>

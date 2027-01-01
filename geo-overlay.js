@@ -275,7 +275,11 @@ export function computeHelmertLeastSquares(pairs, { aspect = 1 } = {}) {
 }
 
 // Pick the best consistent Helmert transform from 2+ matched map labels (RANSAC seed + least-squares refit over all inliers)
-export function selectBestAutoTransform(matchedLabels, { aspect = 1 } = {}) {
+// Supports optional physical scale bounds (minMercW/maxMercW) and required inner anchor (mustContainLatLon) to prevent false overlays!
+export function selectBestAutoTransform(
+  matchedLabels,
+  { aspect = 1, minMercW = 0, maxMercW = Infinity, mustContainLatLon = null, containMargin = 0.22 } = {}
+) {
   if (!Array.isArray(matchedLabels) || matchedLabels.length < 2) return null;
   const effAspect = Number.isFinite(aspect) && aspect > 0.1 && aspect < 10 ? aspect : 1;
   let bestTf = null;
@@ -289,16 +293,31 @@ export function selectBestAutoTransform(matchedLabels, { aspect = 1 } = {}) {
       if (planDist < 0.16) continue;
       const tf = computeHelmertTransform(a.planPt, b.planPt, a.geoPt, b.geoPt, { aspect: effAspect });
       if (!tf) continue;
-      // Reject unrealistic scale (map width < 120 m or > 40 km)
-      if (tf.scaleMPerUnit < 120 || tf.scaleMPerUnit > 40000) continue;
+      // Reject unrealistic scale (map width < 120 m or > 40 km, or outside known map scale bounds)
+      if (tf.scaleMPerUnit < Math.max(120, minMercW) || tf.scaleMPerUnit > Math.min(40000, maxMercW)) continue;
+
+      if (mustContainLatLon && Number.isFinite(mustContainLatLon.lat) && Number.isFinite(mustContainLatLon.lon)) {
+        const pt = latLonToPlan(tf, mustContainLatLon.lat, mustContainLatLon.lon);
+        if (!pt || pt.x < -containMargin || pt.x > 1 + containMargin || pt.y < -containMargin || pt.y > 1 + containMargin) {
+          continue;
+        }
+      }
+
       // Most road plans are roughly north-up or rotated ~90°/180°/270°; small bonus for near-north-up
       const distFrom0 = Math.min(tf.rotationDeg, 360 - tf.rotationDeg);
-      let score = planDist * 10 + (a.isPlace ? 3 : 0) + (b.isPlace ? 3 : 0) - (distFrom0 > 35 ? 2 : 0);
+      const distFromCardinal = Math.min(
+        distFrom0,
+        Math.abs(tf.rotationDeg - 90),
+        Math.abs(tf.rotationDeg - 180),
+        Math.abs(tf.rotationDeg - 270)
+      );
+      const ptBonus = (p) => (p.isIntersection ? 5 : p.isPlace ? 3 : p.isShortRoad ? 2 : 0);
+      let score = planDist * 10 + ptBonus(a) + ptBonus(b) - (distFrom0 > 35 && distFromCardinal > 12 ? 2 : 0);
 
       // Verify against all remaining labels (consistency check!)
       const inlierSet = [a, b];
       if (matchedLabels.length >= 3) {
-        const tolM = Math.max(180, tf.scaleMPerUnit * 0.16);
+        const tolM = Math.max(160, tf.scaleMPerUnit * 0.14);
         for (let k = 0; k < matchedLabels.length; k++) {
           if (k === i || k === j) continue;
           const pred = planToLatLon(tf, matchedLabels[k].planPt.x, matchedLabels[k].planPt.y);
@@ -308,29 +327,73 @@ export function selectBestAutoTransform(matchedLabels, { aspect = 1 } = {}) {
           const errM = Math.hypot(m1.x - m2.x, m1.y - m2.y);
           if (errM <= tolM) {
             inlierSet.push(matchedLabels[k]);
-            score += 12 - (errM / tolM) * 4;
+            score += 12 + ptBonus(matchedLabels[k]) * 0.6 - (errM / tolM) * 4;
           }
         }
         // Require at least 1 consistent 3rd point when 3+ labels exist
         if (inlierSet.length < 3) continue;
       } else {
-        // With only 2 labels, require both to be distinct settlements (places) and near north-up (< 25°)
-        if (!(a.isPlace && b.isPlace && distFrom0 <= 25)) continue;
+        // With only 2 labels, require both to be distinct settlements/intersections and near north-up (< 25°)
+        if (!((a.isPlace || a.isIntersection) && (b.isPlace || b.isIntersection) && distFrom0 <= 25)) continue;
       }
 
       if (score > bestScore) {
-        bestScore = score;
         const refined = inlierSet.length >= 3 ? computeHelmertLeastSquares(inlierSet, { aspect: effAspect }) || tf : tf;
+        if (refined.scaleMPerUnit < Math.max(120, minMercW) || refined.scaleMPerUnit > Math.min(40000, maxMercW)) continue;
+        // Measure RMS residual across all inliers in real ground meters
+        let sqErr = 0;
+        for (const inl of inlierSet) {
+          const pred = planToLatLon(refined, inl.planPt.x, inl.planPt.y);
+          if (pred) {
+            const d = haversineMeters(pred, inl.geoPt);
+            sqErr += d * d;
+          }
+        }
+        const rmsErrorM = Math.round(Math.sqrt(sqErr / Math.max(1, inlierSet.length)));
+        bestScore = score;
         bestTf = {
           ...refined,
           matchedPair: [a.text, b.text],
           verifiedInliers: inlierSet.length - 2,
+          inlierCount: inlierSet.length,
+          rmsErrorM,
           isPlacePair: Boolean(a.isPlace && b.isPlace),
         };
       }
     }
   }
   return bestTf;
+}
+
+// Fine-tune an active overlay transform by shifting (dxFrac, dyFrac of map span in Mercator) and/or scaling around its center
+export function nudgeOverlayTransform(tf, { dxFrac = 0, dyFrac = 0, scaleFactor = 1 } = {}) {
+  if (!tf) return null;
+  const centerGeo = planToLatLon(tf, 0.5, 0.5);
+  if (!centerGeo) return null;
+  const cm = latLonToMercator(centerGeo.lat, centerGeo.lon);
+  const cX = cm.x;
+  const cY = -cm.y;
+  const shiftX = (tf.scaleMPerUnit || 1000) * dxFrac;
+  const shiftY = (tf.scaleMPerUnit || 1000) * dyFrac;
+  const s = Number.isFinite(scaleFactor) && scaleFactor > 0.5 && scaleFactor < 2 ? scaleFactor : 1;
+
+  const newA = tf.a * s;
+  const newB = tf.b * s;
+  const newC = (Number.isFinite(tf.c) ? tf.c : tf.b) * s;
+  const newD = (Number.isFinite(tf.d) ? tf.d : tf.a) * s;
+  const newTx = cX + shiftX - (tf.kind === 'affine' ? newA * 0.5 + newB * 0.5 : newA * 0.5 - newB * 0.5);
+  const newTy = cY + shiftY - (newC * 0.5 + newD * 0.5);
+
+  return {
+    ...tf,
+    a: newA,
+    b: newB,
+    c: newC,
+    d: newD,
+    tx: newTx,
+    ty: newTy,
+    scaleMPerUnit: (tf.scaleMPerUnit || 1000) * s,
+  };
 }
 
 function haversineMeters(a, b) {
@@ -585,24 +648,67 @@ export function createRotatedPlanLeafletLayer(L, imageEl, transform, { opacity =
 // by masking out red closure arrows, yellow detour signs, blue signs, and solid white/black title blocks,
 // then matching road/water/building edge geometry via coarse-to-fine masked ZNCC!
 
-// Detect the main contiguous map viewport inside a PDF page (crops away A4 white margins,
-// Word headers like "Omkørsel...", and right-hand legend/title-block panels).
+// Detect the main contiguous map viewport inside a PDF page (crops away A4 white outer margins,
+// Word headers like "Omkørsel...", MapCentia bottom title strips, and CAD/PEAB right-hand legend panels).
 function detectPlanMapCrop(imgData) {
   const srcW = imgData?.width || 0;
   const srcH = imgData?.height || 0;
   const src = imgData?.data;
   if (!srcW || !srcH || !src) return { x0: 0, y0: 0, x1: 1, y1: 1 };
 
+  // 1. Detect crisp horizontal bottom title-bar separator (MapCentia / municipal layouts at y in [0.76..0.94])
+  //    and vertical right-hand legend separator (CAD / PEAB layouts at x in [0.68..0.88]).
+  let frameBottom = 1;
+  for (let py = Math.floor(srcH * 0.76); py <= Math.floor(srcH * 0.94); py++) {
+    let dark = 0;
+    const xStart = Math.floor(srcW * 0.06);
+    const xEnd = Math.floor(srcW * 0.94);
+    const step = Math.max(1, Math.floor((xEnd - xStart) / 140));
+    let tot = 0;
+    for (let px = xStart; px < xEnd; px += step) {
+      const off = (py * srcW + px) * 4;
+      const lum = 0.299 * src[off] + 0.587 * src[off + 1] + 0.114 * src[off + 2];
+      tot++;
+      if (lum < 140) dark++;
+    }
+    if (tot > 0 && dark / tot >= 0.72) {
+      frameBottom = Math.min(frameBottom, py / srcH);
+      break;
+    }
+  }
+
+  let frameRight = 1;
+  for (let px = Math.floor(srcW * 0.68); px <= Math.floor(srcW * 0.88); px++) {
+    let dark = 0;
+    const yStart = Math.floor(srcH * 0.06);
+    const yEnd = Math.floor(srcH * Math.min(0.94, frameBottom));
+    const step = Math.max(1, Math.floor((yEnd - yStart) / 120));
+    let tot = 0;
+    for (let py = yStart; py < yEnd; py += step) {
+      const off = (py * srcW + px) * 4;
+      const lum = 0.299 * src[off] + 0.587 * src[off + 1] + 0.114 * src[off + 2];
+      tot++;
+      if (lum < 140) dark++;
+    }
+    if (tot > 0 && dark / tot >= 0.68) {
+      frameRight = Math.min(frameRight, px / srcW);
+      break;
+    }
+  }
+
+  // 2. Find largest contiguous tinted map region inside [0..frameRight, 0..frameBottom]
   const gw = 120;
   const gh = Math.max(40, Math.round((gw * srcH) / srcW));
   const raw = new Uint8Array(gw * gh);
   const sxStep = srcW / gw;
   const syStep = srcH / gh;
+  const maxGx = Math.min(gw, Math.floor(frameRight * gw));
+  const maxGy = Math.min(gh, Math.floor(frameBottom * gh));
 
-  for (let y = 0; y < gh; y++) {
+  for (let y = 0; y < maxGy; y++) {
     const sy0 = Math.floor(y * syStep);
     const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.floor((y + 1) * syStep)));
-    for (let x = 0; x < gw; x++) {
+    for (let x = 0; x < maxGx; x++) {
       const sx0 = Math.floor(x * sxStep);
       const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.floor((x + 1) * sxStep)));
       let mapLike = 0;
@@ -618,28 +724,26 @@ function detectPlanMapCrop(imgData) {
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
           const sat = Math.max(r, g, b) - Math.min(r, g, b);
           total++;
-          // Map background (OSM #f2efe9, DK Skærmkort #f6f4ef, roads, parks, water) is non-pure-white
-          // Exclude pure white paper (>= 250 low-sat) and pure black text (< 45 low-sat)
           const isPaper = lum >= 249 && sat < 10;
           const isBlackText = lum < 45 && sat < 18;
           if (!isPaper && !isBlackText) mapLike++;
         }
       }
-      if (total > 0 && mapLike / total >= 0.45) raw[y * gw + x] = 1;
+      if (total > 0 && mapLike / total >= 0.42) raw[y * gw + x] = 1;
     }
   }
 
-  // Morphological opening (erode then dilate by 1 cell) to drop stray text headers/logos outside the map
+  // Morphological opening (erode 1 then dilate 1) to drop stray text headers/logos outside the map
   const eroded = new Uint8Array(gw * gh);
-  for (let y = 1; y < gh - 1; y++) {
-    for (let x = 1; x < gw - 1; x++) {
+  for (let y = 1; y < maxGy - 1; y++) {
+    for (let x = 1; x < maxGx - 1; x++) {
       const i = y * gw + x;
       if (raw[i] && raw[i - 1] && raw[i + 1] && raw[i - gw] && raw[i + gw]) eroded[i] = 1;
     }
   }
   const opened = new Uint8Array(gw * gh);
-  for (let y = 1; y < gh - 1; y++) {
-    for (let x = 1; x < gw - 1; x++) {
+  for (let y = 1; y < maxGy - 1; y++) {
+    for (let x = 1; x < maxGx - 1; x++) {
       if (!eroded[y * gw + x]) continue;
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) opened[(y + dy) * gw + (x + dx)] = 1;
@@ -653,8 +757,8 @@ function detectPlanMapCrop(imgData) {
   const qx = new Int16Array(gw * gh);
   const qy = new Int16Array(gw * gh);
 
-  for (let y = 0; y < gh; y++) {
-    for (let x = 0; x < gw; x++) {
+  for (let y = 0; y < maxGy; y++) {
+    for (let x = 0; x < maxGx; x++) {
       const start = y * gw + x;
       if (!opened[start] || visited[start]) continue;
       let head = 0;
@@ -676,7 +780,7 @@ function detectPlanMapCrop(imgData) {
         for (const [dx, dy] of dirs) {
           const nx = cx + dx;
           const ny = cy + dy;
-          if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+          if (nx < 0 || nx >= maxGx || ny < 0 || ny >= maxGy) continue;
           const ni = ny * gw + nx;
           if (opened[ni] && !visited[ni]) {
             visited[ni] = 1;
@@ -692,16 +796,26 @@ function detectPlanMapCrop(imgData) {
     }
   }
 
-  if (!bestComp || bestComp.count < gw * gh * 0.1) {
-    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  // If the map has a pure-white background (e.g. dæmpet Skærmkort / MapCentia), tinted component is small -> use detected frame bounds!
+  if (!bestComp || bestComp.count < gw * gh * 0.16) {
+    const padX = frameRight * 0.025;
+    const padY = frameBottom * 0.025;
+    return {
+      x0: padX,
+      y0: padY,
+      x1: Math.max(padX + 0.2, frameRight - padX),
+      y1: Math.max(padY + 0.2, frameBottom - padY),
+    };
   }
   const x0 = Math.max(0, bestComp.minX / gw);
   const y0 = Math.max(0, bestComp.minY / gh);
-  const x1 = Math.min(1, (bestComp.maxX + 1) / gw);
-  const y1 = Math.min(1, (bestComp.maxY + 1) / gh);
+  const x1 = Math.min(frameRight, (bestComp.maxX + 1) / gw);
+  const y1 = Math.min(frameBottom, (bestComp.maxY + 1) / gh);
   const cw = x1 - x0;
   const ch = y1 - y0;
-  if (cw < 0.2 || ch < 0.2) return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  if (cw < 0.25 || ch < 0.25) {
+    return { x0: 0.02, y0: 0.02, x1: Math.max(0.3, frameRight - 0.02), y1: Math.max(0.3, frameBottom - 0.02) };
+  }
   // Inset slightly (1.5 % of crop) to trim any black border frame around the embedded map image
   const padX = cw * 0.015;
   const padY = ch * 0.015;
@@ -713,39 +827,70 @@ function detectPlanMapCrop(imgData) {
   };
 }
 
-function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, crop = null } = {}) {
+// Estimate full PDF page width in EPSG:3857 Web Mercator meters from explicit map scale (e.g. 1:25000)
+// and PDF page width in PDF points (1 pt = 25.4 / 72 mm). Accounts for Web Mercator 1/cos(lat) stretch (~1.82 in DK).
+export function estimatePlanMercatorWidth(mapScale, pageWidthPt, lat = 56.8) {
+  const s = Number(mapScale);
+  const wPt = Number(pageWidthPt);
+  if (!Number.isFinite(s) || s < 200 || s > 100000 || !Number.isFinite(wPt) || wPt < 100) return null;
+  const pageWidthMeters = (wPt * 25.4) / 72 / 1000;
+  const groundWidthM = pageWidthMeters * s;
+  const cosLat = Math.max(0.25, Math.cos((Number(lat || 56.8) * Math.PI) / 180));
+  return groundWidthM / cosLat;
+}
+
+function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, crop = null, rotateDeg = 0 } = {}) {
   const srcW = imgData?.width || 0;
   const srcH = imgData?.height || 0;
   const src = imgData?.data;
   if (!srcW || !srcH || !src || dstW < 8 || dstH < 8) return null;
 
-  const cropX0 = crop ? Math.floor(crop.x0 * srcW) : 0;
-  const cropY0 = crop ? Math.floor(crop.y0 * srcH) : 0;
-  const cropW = crop ? Math.max(8, Math.round((crop.x1 - crop.x0) * srcW)) : srcW;
-  const cropH = crop ? Math.max(8, Math.round((crop.y1 - crop.y0) * srcH)) : srcH;
+  const rot = ((Number(rotateDeg) % 360) + 360) % 360;
+  const cX0 = crop ? crop.x0 : 0;
+  const cY0 = crop ? crop.y0 : 0;
+  const cW = crop ? Math.max(0.05, crop.x1 - crop.x0) : 1;
+  const cH = crop ? Math.max(0.05, crop.y1 - crop.y0) : 1;
+
+  // Map a rotated destination coordinate (rx, ry) in [0..dstW) x [0..dstH) back to source pixel (sx, sy)
+  const mapToSrc = (rx, ry) => {
+    const u = rx / dstW;
+    const v = ry / dstH;
+    let uc = u;
+    let vc = v;
+    if (rot === 90) {
+      uc = v;
+      vc = 1 - u;
+    } else if (rot === 180) {
+      uc = 1 - u;
+      vc = 1 - v;
+    } else if (rot === 270) {
+      uc = 1 - v;
+      vc = u;
+    }
+    const sx = Math.max(0, Math.min(srcW - 1, Math.floor((cX0 + uc * cW) * srcW)));
+    const sy = Math.max(0, Math.min(srcH - 1, Math.floor((cY0 + vc * cH) * srcH)));
+    return [sx, sy];
+  };
 
   const n = dstW * dstH;
   const lum = new Float32Array(n);
+  const water = new Float32Array(n);
   const mask = new Uint8Array(n);
   mask.fill(1);
   const whiteFlag = new Uint8Array(n);
 
-  const sxStep = cropW / dstW;
-  const syStep = cropH / dstH;
+  // Sample 3x3 sub-points inside each rotated destination cell for clean anti-aliased area averaging
+  const subOffsets = [0.2, 0.5, 0.8];
+  let waterCount = 0;
 
   for (let y = 0; y < dstH; y++) {
-    const sy0 = cropY0 + Math.floor(y * syStep);
-    const sy1 = Math.min(srcH, Math.max(sy0 + 1, cropY0 + Math.floor((y + 1) * syStep)));
     for (let x = 0; x < dstW; x++) {
-      const sx0 = cropX0 + Math.floor(x * sxStep);
-      const sx1 = Math.min(srcW, Math.max(sx0 + 1, cropX0 + Math.floor((x + 1) * sxStep)));
       let sr = 0, sg = 0, sb = 0, cnt = 0;
       let badOverlay = 0;
-      // Sample up to a 3x3 grid inside each destination cell for fast, clean area averaging
-      const yInc = Math.max(1, Math.floor((sy1 - sy0) / 3));
-      const xInc = Math.max(1, Math.floor((sx1 - sx0) / 3));
-      for (let sy = sy0; sy < sy1; sy += yInc) {
-        for (let sx = sx0; sx < sx1; sx += xInc) {
+      let waterHits = 0;
+      for (let oy = 0; oy < 3; oy++) {
+        for (let ox = 0; ox < 3; ox++) {
+          const [sx, sy] = mapToSrc(x + subOffsets[ox], y + subOffsets[oy]);
           const off = (sy * srcW + sx) * 4;
           const r = src[off];
           const g = src[off + 1];
@@ -754,29 +899,38 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
           sg += g;
           sb += b;
           cnt++;
+          // Pastel water blue (OSM #aad3df, MapCentia/DK #b6d9f2 / #cbe3f5) — distinct from vivid blue traffic signs
+          if (b >= 175 && r >= 115 && r <= 228 && b - r >= 12 && b - r <= 78 && b >= g - 3 && g >= r + 4) {
+            waterHits++;
+          }
           if (maskOverlays) {
-            const isRed = r >= 135 && r - Math.max(g, b) >= 52;
+            const isRed = r >= 135 && r - Math.max(g, b) >= 50;
             const isYellow = r >= 180 && g >= 165 && b <= 108 && r - b >= 75;
-            const isBlueSign = b >= 145 && b - r >= 58 && g < 185;
+            const isBlueSign = b >= 140 && b - r >= 65 && g < 175;
+            const isVividGreenBox = g >= 115 && g - Math.max(r, b) >= 48;
             const isDarkInk = r < 52 && g < 52 && b < 52;
-            if (isRed || isYellow || isBlueSign || isDarkInk) badOverlay++;
+            if (isRed || isYellow || isBlueSign || isVividGreenBox || isDarkInk) badOverlay++;
           }
         }
       }
       const idx = y * dstW + x;
-      const ar = sr / Math.max(1, cnt);
-      const ag = sg / Math.max(1, cnt);
-      const ab = sb / Math.max(1, cnt);
+      const ar = sr / cnt;
+      const ag = sg / cnt;
+      const ab = sb / cnt;
       const lVal = 0.299 * ar + 0.587 * ag + 0.114 * ab;
       lum[idx] = lVal;
-      if (lVal >= 250) whiteFlag[idx] = 1;
+      const wFrac = waterHits / cnt;
+      water[idx] = wFrac >= 0.45 ? 1 : 0;
+      if (water[idx] > 0) waterCount++;
+      if (lVal >= 253) whiteFlag[idx] = 1;
       if (maskOverlays && badOverlay > 0) mask[idx] = 0;
     }
   }
 
-  // Mask out large solid-white title blocks (> 85% pure white in an adaptive cell)
+  // Mask out ONLY large completely blank pure-white title-block boxes (100% pure white >= 253 in a large block),
+  // NEVER masking white-background Danish maps (MapCentia / dæmpet Skærmkort / white city roads)!
   if (maskOverlays) {
-    const cell = Math.max(4, Math.min(8, Math.round(dstW / 20)));
+    const cell = Math.max(8, Math.min(14, Math.round(dstW / 12)));
     for (let cy = 0; cy < dstH; cy += cell) {
       const yEnd = Math.min(dstH, cy + cell);
       for (let cx = 0; cx < dstW; cx += cell) {
@@ -788,7 +942,7 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
             if (whiteFlag[y * dstW + x]) whites++;
           }
         }
-        if (tot > 0 && whites / tot >= 0.85) {
+        if (tot >= 36 && whites / tot >= 0.99) {
           for (let y = cy; y < yEnd; y++) {
             for (let x = cx; x < xEnd; x++) mask[y * dstW + x] = 0;
           }
@@ -815,8 +969,7 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
 
   // Polarity-invariant double-angle oriented edge channels:
   // ox = m * cos(2*theta), oy = m * sin(2*theta) where theta is gradient angle.
-  // Invariant to light/dark color palette inversions between DK Skærmkort and OpenStreetMap,
-  // while strongly distinguishing road orientations (0° vs 90° vs ±45°) so unrelated towns never correlate!
+  // Soft sub-linear compression (mag^0.65) boosts subtle MapCentia/light-gray roads & buildings equally with bold highways!
   const rawOx = new Float32Array(n);
   const rawOy = new Float32Array(n);
   for (let y = 1; y < dstH - 1; y++) {
@@ -838,10 +991,9 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
         2 * lum[i + dstW] +
         lum[i + dstW + 1];
       const g2 = gx * gx + gy * gy;
-      if (g2 < 16) continue;
+      if (g2 < 4) continue;
       const mag = Math.sqrt(g2);
-      // Softly compress text/label spikes so road network & water geometry dominate
-      const m = Math.min(80, mag * 0.25);
+      const m = Math.min(28, Math.pow(mag * 0.25, 0.65));
       rawOx[i] = (m * (gx * gx - gy * gy)) / g2;
       rawOy[i] = (m * (2 * gx * gy)) / g2;
     }
@@ -886,11 +1038,12 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
         mask[y * dstW + x] = 0;
         ox[y * dstW + x] = 0;
         oy[y * dstW + x] = 0;
+        water[y * dstW + x] = 0;
       }
     }
   }
 
-  return { w: dstW, h: dstH, ox, oy, mask };
+  return { w: dstW, h: dstH, ox, oy, water, waterFrac: waterCount / Math.max(1, n), mask };
 }
 
 function sampleTemplatePoints(grid, sampleStride = 2) {
@@ -898,10 +1051,12 @@ function sampleTemplatePoints(grid, sampleStride = 2) {
   const ys = [];
   const vxs = [];
   const vys = [];
+  const vws = [];
   let minX = grid.w;
   let maxX = 0;
   let minY = grid.h;
   let maxY = 0;
+  let waterHits = 0;
   for (let y = 2; y < grid.h - 2; y += sampleStride) {
     for (let x = 2; x < grid.w - 2; x += sampleStride) {
       const i = y * grid.w + x;
@@ -910,6 +1065,9 @@ function sampleTemplatePoints(grid, sampleStride = 2) {
       ys.push(y);
       vxs.push(grid.ox[i]);
       vys.push(grid.oy[i]);
+      const wv = grid.water ? grid.water[i] : 0;
+      vws.push(wv);
+      if (wv > 0) waterHits++;
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
@@ -923,12 +1081,29 @@ function sampleTemplatePoints(grid, sampleStride = 2) {
     normT2 += vxs[k] * vxs[k] + vys[k] * vys[k];
   }
   if (normT2 < 1e-2) return null;
+  // Activate water channel when the plan contains meaningful coastline/fjords/lakes (>= 1.2% of valid pixels)
+  const useWater = waterHits >= Math.max(8, count * 0.012);
+  let meanW = 0;
+  let varW = 0;
+  let centeredW = null;
+  if (useWater) {
+    meanW = waterHits / count;
+    centeredW = new Float32Array(count);
+    for (let k = 0; k < count; k++) {
+      const d = vws[k] - meanW;
+      centeredW[k] = d;
+      varW += d * d;
+    }
+  }
   return {
     xs: Int16Array.from(xs),
     ys: Int16Array.from(ys),
     vxs: Float32Array.from(vxs),
     vys: Float32Array.from(vys),
     invNormT: 1 / Math.sqrt(normT2),
+    useWater: useWater && varW > 1e-2,
+    centeredW,
+    invStdW: varW > 1e-2 ? 1 / Math.sqrt(varW) : 0,
     count,
     minX,
     maxX,
@@ -941,9 +1116,32 @@ function evalOrientedCorrAt(baseGrid, tpl, ox, oy) {
   const bw = baseGrid.w;
   const bOx = baseGrid.ox;
   const bOy = baseGrid.oy;
-  const { xs, ys, vxs, vys, invNormT, count } = tpl;
+  const { xs, ys, vxs, vys, invNormT, count, useWater, centeredW, invStdW } = tpl;
   let dot = 0;
   let normB2 = 0;
+  if (useWater && baseGrid.water) {
+    const bW = baseGrid.water;
+    let dotW = 0;
+    let sumBW = 0;
+    let sumBW2 = 0;
+    for (let k = 0; k < count; k++) {
+      const idx = (oy + ys[k]) * bw + (ox + xs[k]);
+      const bx = bOx[idx];
+      const by = bOy[idx];
+      dot += vxs[k] * bx + vys[k] * by;
+      normB2 += bx * bx + by * by;
+      const w = bW[idx];
+      dotW += centeredW[k] * w;
+      sumBW += w;
+      sumBW2 += w * w;
+    }
+    if (normB2 < 1e-2) return -1;
+    const edgeScore = (dot * invNormT) / Math.sqrt(normB2);
+    const varBW = sumBW2 - (sumBW * sumBW) / count;
+    const waterScore = varBW > 1e-2 ? (dotW * invStdW) / Math.sqrt(varBW) : 0;
+    return edgeScore * 0.72 + waterScore * 0.28;
+  }
+
   for (let k = 0; k < count; k++) {
     const idx = (oy + ys[k]) * bw + (ox + xs[k]);
     const bx = bOx[idx];
@@ -955,22 +1153,47 @@ function evalOrientedCorrAt(baseGrid, tpl, ox, oy) {
   return (dot * invNormT) / Math.sqrt(normB2);
 }
 
+function buildTransformFromCropBox(crop, rotDeg, fullAspect, cropXTL, cropYTL, cropXBR, cropYBR) {
+  const gTL = mercatorToLatLon(cropXTL, cropYTL);
+  const gBR = mercatorToLatLon(cropXBR, cropYBR);
+  const rot = ((Number(rotDeg) % 360) + 360) % 360;
+  let pTL = { x: crop.x0, y: crop.y0 };
+  let pBR = { x: crop.x1, y: crop.y1 };
+  if (rot === 90) {
+    pTL = { x: crop.x0, y: crop.y1 };
+    pBR = { x: crop.x1, y: crop.y0 };
+  } else if (rot === 180) {
+    pTL = { x: crop.x1, y: crop.y1 };
+    pBR = { x: crop.x0, y: crop.y0 };
+  } else if (rot === 270) {
+    pTL = { x: crop.x1, y: crop.y0 };
+    pBR = { x: crop.x0, y: crop.y1 };
+  }
+  return computeHelmertTransform(pTL, pBR, gTL, gBR, { aspect: fullAspect });
+}
+
 /**
- * Align a north-up plan ImageData onto a reference basemap ImageData covering `basemapMercBounds`
+ * Align a plan ImageData onto a reference basemap ImageData covering `basemapMercBounds`
  * ({ minX, maxX, minY, maxY } in EPSG:3857 Web Mercator meters, where minY is South and maxY is North).
- * Uses polarity-invariant double-angle oriented edge correlation (zero AI).
- * Returns `{ transform, score, psr, matchedBox }` or `null` if no confident match is found.
+ * Supports multi-orientation (0/90/180/270 deg), physical scale bounds, coastline/water + oriented road edges,
+ * and strict second-peak isolation to prevent false positives (100 % AI-free).
  */
 export function matchPlanImageToBasemap(
   planImgData,
   basemapImgData,
   basemapMercBounds,
   {
+    rotations = [0],
     minFracW = 0.2,
-    maxFracW = 0.92,
+    maxFracW = 0.94,
     numScales = 15,
-    minScore = 0.34,
-    minPsr = 5.5,
+    minMercW = 0,
+    maxMercW = Infinity,
+    mustContainLatLon = null,
+    containMargin = 0.18,
+    minScore = 0.32,
+    minPsr = 4.8,
+    minPeakRatio = 1.15,
     coarseBaseW = 190,
     fineBaseW = 360,
   } = {}
@@ -982,7 +1205,7 @@ export function matchPlanImageToBasemap(
   const crop = detectPlanMapCrop(planImgData);
   const cropWFrac = Math.max(0.15, crop.x1 - crop.x0);
   const cropHFrac = Math.max(0.15, crop.y1 - crop.y0);
-  const cropAspect = (planImgData.width * cropWFrac) / (planImgData.height * cropHFrac);
+  const cropAspect0 = (planImgData.width * cropWFrac) / (planImgData.height * cropHFrac);
 
   const baseAspect = basemapImgData.width / basemapImgData.height;
   const cw = Math.max(80, Math.round(coarseBaseW));
@@ -990,45 +1213,75 @@ export function matchPlanImageToBasemap(
   const baseCoarse = buildEdgeStructureGrid(basemapImgData, cw, ch, { maskOverlays: false });
   if (!baseCoarse) return null;
 
+  const spanX = basemapMercBounds.maxX - basemapMercBounds.minX;
+  const spanY = basemapMercBounds.maxY - basemapMercBounds.minY;
+  const rotList = Array.isArray(rotations) && rotations.length ? rotations : [0];
+
   const logMin = Math.log(Math.max(0.12, minFracW));
-  const logMax = Math.log(Math.min(0.96, maxFracW));
+  const logMax = Math.log(Math.min(0.98, maxFracW));
   const coarsePeaks = [];
   let scoreSum = 0;
   let scoreSqSum = 0;
   let scoreCount = 0;
 
-  for (let si = 0; si < numScales; si++) {
-    const fracW = Math.exp(logMin + ((logMax - logMin) * si) / Math.max(1, numScales - 1));
-    const tw = Math.round(cw * fracW);
-    const th = Math.round(tw / cropAspect);
-    if (tw < 24 || th < 16 || tw >= cw + 12 || th >= ch + 12) continue;
-    const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop });
-    if (!tplGrid) continue;
-    const tpl = sampleTemplatePoints(tplGrid, 2);
-    if (!tpl) continue;
+  // Map mustContainLatLon to coarse grid coordinates if provided
+  let reqCx = null;
+  let reqCy = null;
+  if (mustContainLatLon && Number.isFinite(mustContainLatLon.lat) && Number.isFinite(mustContainLatLon.lon)) {
+    const rm = latLonToMercator(mustContainLatLon.lat, mustContainLatLon.lon);
+    reqCx = ((rm.x - basemapMercBounds.minX) / spanX) * cw;
+    reqCy = ((basemapMercBounds.maxY - rm.y) / spanY) * ch;
+  }
 
-    // Allow masked areas inside crop to overhang outside basemap while keeping all valid map pixels inside
-    const oxStart = -tpl.minX;
-    const oxEnd = cw - 1 - tpl.maxX;
-    const oyStart = -tpl.minY;
-    const oyEnd = ch - 1 - tpl.maxY;
-    if (oxEnd < oxStart || oyEnd < oyStart) continue;
+  for (const rotDeg of rotList) {
+    const rot = ((Number(rotDeg) % 360) + 360) % 360;
+    const isSwapped = rot === 90 || rot === 270;
+    const rotAspect = isSwapped ? 1 / cropAspect0 : cropAspect0;
+    const pageFracW = isSwapped ? cropHFrac : cropWFrac;
 
-    let bestForScale = null;
-    for (let oy = oyStart; oy <= oyEnd; oy += 2) {
-      for (let ox = oxStart; ox <= oxEnd; ox += 2) {
-        const sc = evalOrientedCorrAt(baseCoarse, tpl, ox, oy);
-        if (sc > -0.9) {
-          scoreSum += sc;
-          scoreSqSum += sc * sc;
-          scoreCount++;
-        }
-        if (!bestForScale || sc > bestForScale.score) {
-          bestForScale = { score: sc, fracW, ox, oy, tw, th };
+    for (let si = 0; si < numScales; si++) {
+      const fracW = Math.exp(logMin + ((logMax - logMin) * si) / Math.max(1, numScales - 1));
+      // Physical scale guard: check implied full-page width in Mercator meters
+      const impliedFullMercW = (fracW * spanX) / pageFracW;
+      if (impliedFullMercW < minMercW || impliedFullMercW > maxMercW) continue;
+
+      const tw = Math.round(cw * fracW);
+      const th = Math.round(tw / rotAspect);
+      if (tw < 24 || th < 16 || tw >= cw + 12 || th >= ch + 12) continue;
+      const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop, rotateDeg: rot });
+      if (!tplGrid) continue;
+      const tpl = sampleTemplatePoints(tplGrid, 2);
+      if (!tpl) continue;
+
+      const oxStart = -tpl.minX;
+      const oxEnd = cw - 1 - tpl.maxX;
+      const oyStart = -tpl.minY;
+      const oyEnd = ch - 1 - tpl.maxY;
+      if (oxEnd < oxStart || oyEnd < oyStart) continue;
+
+      let bestForScale = null;
+      for (let oy = oyStart; oy <= oyEnd; oy += 2) {
+        for (let ox = oxStart; ox <= oxEnd; ox += 2) {
+          const sc = evalOrientedCorrAt(baseCoarse, tpl, ox, oy);
+          if (sc > -0.9) {
+            scoreSum += sc;
+            scoreSqSum += sc * sc;
+            scoreCount++;
+          }
+          if (reqCx !== null && reqCy !== null) {
+            const padX = tw * containMargin;
+            const padY = th * containMargin;
+            if (reqCx < ox - padX || reqCx > ox + tw + padX || reqCy < oy - padY || reqCy > oy + th + padY) {
+              continue;
+            }
+          }
+          if (!bestForScale || sc > bestForScale.score) {
+            bestForScale = { score: sc, fracW, ox, oy, tw, th, rot, rotAspect };
+          }
         }
       }
+      if (bestForScale) coarsePeaks.push(bestForScale);
     }
-    if (bestForScale) coarsePeaks.push(bestForScale);
   }
 
   if (!coarsePeaks.length || scoreCount < 20) return null;
@@ -1036,9 +1289,20 @@ export function matchPlanImageToBasemap(
   const stdScore = Math.sqrt(Math.max(1e-6, scoreSqSum / scoreCount - meanScore * meanScore));
 
   coarsePeaks.sort((a, b) => b.score - a.score);
-  const topSeeds = coarsePeaks.slice(0, 3);
+  // Pick top 4 diverse coarse seeds (different rotations/positions/scales)
+  const topSeeds = [];
+  for (const pk of coarsePeaks) {
+    if (topSeeds.length >= 4) break;
+    const isDup = topSeeds.some(
+      (s) =>
+        s.rot === pk.rot &&
+        Math.abs(s.fracW - pk.fracW) / Math.max(s.fracW, 1e-4) < 0.14 &&
+        Math.hypot(s.ox + s.tw / 2 - (pk.ox + pk.tw / 2), s.oy + s.th / 2 - (pk.oy + pk.th / 2)) < Math.max(10, s.tw * 0.16)
+    );
+    if (!isDup) topSeeds.push(pk);
+  }
 
-  // Stage 2: Fine refinement around top 3 coarse peaks
+  // Stage 2: Fine refinement around top coarse seeds
   const fw = Math.max(cw, Math.round(fineBaseW));
   const fh = Math.max(ch, Math.round(fw / baseAspect));
   const baseFine = buildEdgeStructureGrid(basemapImgData, fw, fh, { maskOverlays: false });
@@ -1051,13 +1315,19 @@ export function matchPlanImageToBasemap(
   for (const seed of topSeeds) {
     const cxFine = (seed.ox + seed.tw / 2) * scaleRatio;
     const cyFine = (seed.oy + seed.th / 2) * scaleRatio;
+    const isSwapped = seed.rot === 90 || seed.rot === 270;
+    const pageFracW = isSwapped ? cropHFrac : cropWFrac;
+
     for (const mult of fineMults) {
       const fracW = seed.fracW * mult;
       if (fracW < 0.1 || fracW > 1.05) continue;
+      const impliedFullMercW = (fracW * spanX) / pageFracW;
+      if (impliedFullMercW < minMercW || impliedFullMercW > maxMercW) continue;
+
       const tw = Math.round(fw * fracW);
-      const th = Math.round(tw / cropAspect);
+      const th = Math.round(tw / seed.rotAspect);
       if (tw < 28 || th < 20) continue;
-      const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop });
+      const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop, rotateDeg: seed.rot });
       if (!tplGrid) continue;
       const tpl = sampleTemplatePoints(tplGrid, 2);
       if (!tpl) continue;
@@ -1074,7 +1344,7 @@ export function matchPlanImageToBasemap(
         for (let ox = oxMin; ox <= oxMax; ox++) {
           const sc = evalOrientedCorrAt(baseFine, tpl, ox, oy);
           if (!best || sc > best.score) {
-            best = { score: sc, ox, oy, tw, th, fracW };
+            best = { score: sc, ox, oy, tw, th, fracW, rot: seed.rot, seedCoarseScore: seed.score };
           }
         }
       }
@@ -1082,31 +1352,40 @@ export function matchPlanImageToBasemap(
   }
 
   if (!best) return null;
-  const psr = (best.score - meanScore) / Math.max(stdScore, 1e-4);
-  if (best.score < minScore || psr < minPsr) return null;
 
-  const spanX = basemapMercBounds.maxX - basemapMercBounds.minX;
-  const spanY = basemapMercBounds.maxY - basemapMercBounds.minY;
+  // Same-resolution peak isolation check: compare winning seed's coarse score against the strongest
+  // spatially distinct (or differently rotated) coarse peak so fine-vs-coarse resolution shifts never distort the ratio!
+  const bestCxC = (best.ox + best.tw / 2) / scaleRatio;
+  const bestCyC = (best.oy + best.th / 2) / scaleRatio;
+  const bestTwC = best.tw / scaleRatio;
+  let secondBestScore = meanScore;
+  for (const pk of coarsePeaks) {
+    const distC = Math.hypot(pk.ox + pk.tw / 2 - bestCxC, pk.oy + pk.th / 2 - bestCyC);
+    const isDistinct = pk.rot !== best.rot || distC > Math.max(14, bestTwC * 0.26);
+    if (isDistinct) {
+      secondBestScore = pk.score;
+      break;
+    }
+  }
+  const refPeakScore = Math.max(best.score, best.seedCoarseScore || 0);
+  const peakRatio = refPeakScore / Math.max(0.05, secondBestScore);
+  const psr = (best.score - meanScore) / Math.max(stdScore, 1e-4);
+  if (best.score < minScore || psr < minPsr || peakRatio < minPeakRatio) return null;
+
   const cropXTL = basemapMercBounds.minX + (best.ox / fw) * spanX;
   const cropYTL = basemapMercBounds.maxY - (best.oy / fh) * spanY;
   const cropXBR = basemapMercBounds.minX + ((best.ox + best.tw) / fw) * spanX;
   const cropYBR = basemapMercBounds.maxY - ((best.oy + best.th) / fh) * spanY;
 
-  const gCropTL = mercatorToLatLon(cropXTL, cropYTL);
-  const gCropBR = mercatorToLatLon(cropXBR, cropYBR);
-  const tf = computeHelmertTransform(
-    { x: crop.x0, y: crop.y0 },
-    { x: crop.x1, y: crop.y1 },
-    gCropTL,
-    gCropBR,
-    { aspect: fullAspect }
-  );
+  const tf = buildTransformFromCropBox(crop, best.rot, fullAspect, cropXTL, cropYTL, cropXBR, cropYBR);
   if (!tf) return null;
 
   return {
     transform: tf,
     score: Number(best.score.toFixed(3)),
     psr: Number(psr.toFixed(2)),
+    peakRatio: Number(peakRatio.toFixed(2)),
+    rotationDeg: best.rot,
     crop,
     matchedBox: { x: best.ox / fw, y: best.oy / fh, w: best.tw / fw, h: best.th / fh },
   };
