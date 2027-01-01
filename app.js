@@ -2475,9 +2475,33 @@ function renderRoutesResult(data) {
       const idx = Number(el.getAttribute('data-route-idx'));
       const layer = routeLayers.get(idx);
       if (layer) {
+        // Highlight selected route without zooming out away from the closure area
+        routeLayers.forEach((otherLayer, otherIdx) => {
+          const other = routes[otherIdx];
+          const baseWeight = other?.impact === 'direct' ? 5 : other?.impact === 'indirect' ? 4 : 3;
+          const baseOpacity = other?.impact === 'direct' ? 0.92 : other?.impact === 'indirect' ? 0.85 : 0.55;
+          otherLayer.setStyle({
+            weight: otherIdx === idx ? baseWeight + 2.5 : baseWeight,
+            opacity: otherIdx === idx ? 1 : baseOpacity * 0.65,
+          });
+        });
         layer.bringToFront();
-        map.fitBounds(layer.getBounds(), { padding: [45, 45] });
-        layer.openPopup();
+        // Open popup at the route point closest to the current map view / closure so the map never jumps away
+        const ref = state.closurePts.length
+          ? L.latLng(state.closurePts[Math.floor(state.closurePts.length / 2)])
+          : map.getCenter();
+        const latlngs = layer.getLatLngs().flat();
+        let bestLl = null;
+        let bestD = Infinity;
+        for (const ll of latlngs) {
+          const d = ref.distanceTo(ll);
+          if (d < bestD) {
+            bestD = d;
+            bestLl = ll;
+          }
+        }
+        if (bestLl) layer.openPopup(bestLl);
+        else layer.openPopup();
       }
     });
   });
