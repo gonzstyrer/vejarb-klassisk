@@ -10,7 +10,7 @@ import {
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20270101f';
+} from './dk-parser.js?v=20270101i';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
@@ -1771,7 +1771,7 @@ async function runAutoOverlayAlignment() {
     });
 
     if (ov?.transform) {
-      const hasExactTextClosure = /^(?:Indlejret koordinat|OpenStreetMap husnummer|OpenStreetMap strækning mellem|OpenStreetMap vejkryds|OpenStreetMap by-til-by)/i.test(
+      const hasExactTextClosure = /^(?:Indlejret koordinat|OpenStreetMap husnummer-interval|OpenStreetMap strækning mellem|OpenStreetMap by-til-by)/i.test(
         state.lastResolved?.method || ''
       );
       activatePlanOverlay(ov.transform, ov.label, {
@@ -2186,9 +2186,9 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
         });
         if (ov?.transform) {
           autoOverlayLabel = ov.label;
-          // Respect user preference: let a verified overlay place/refine the closure when text only found a road/town,
-          // while preserving exact house-number / junction / town-to-town text closures (user can still click transfer button).
-          const hasExactTextClosure = /^(?:Indlejret koordinat|OpenStreetMap husnummer|OpenStreetMap strækning mellem|OpenStreetMap vejkryds|OpenStreetMap by-til-by)/i.test(
+          // Respect user preference: let a verified overlay automatically place/refine the closure when text only found
+          // a road, town, or single junction, while preserving exact multi-point stretches (house-number range, between-streets, town-to-town).
+          const hasExactTextClosure = /^(?:Indlejret koordinat|OpenStreetMap husnummer-interval|OpenStreetMap strækning mellem|OpenStreetMap by-til-by)/i.test(
             resolved.method || ''
           );
           const isImplicitCross = resolved.method === 'OpenStreetMap kort-tværveje';

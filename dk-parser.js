@@ -489,9 +489,9 @@ export function parseDanishClosureText(rawText, fileName = '') {
 
   const detourStreets = [];
   const detourPatterns = [
-    /(?:omkørsel|omkørselsrute|omkørselsmulighed(?:er)?|omkøres|omlægges)\s+(?:via|ad|over|gennem)\.?\s+([^\n.;]+)/gi,
+    /(?:omk[øoae]rs[aei1l]s?[a-zæøå]{0,14}|omkøres|omlægges)\s+(?:via|ad|over|gennem)[.:,\s]{1,6}([^\n;]{3,160})/gi,
     /(?:bussen|busserne|trafikken|rute\s+\w+(?:\s+og\s+rute\s+\w+)?)\s+kører\s+(?:ad|via|over|gennem)\s+((?:(?!\n\n|;|(?<!\d)\.).){3,150})/gis,
-    /omkørsel\s+ad\s*:\s*([^\n.;]+)/gi,
+    /omk[øoae]rs[aei1l]\s+ad\s*:\s*([^\n.;]+)/gi,
   ];
   for (const detourRe of detourPatterns) {
     for (const dm of filtered.matchAll(detourRe)) {
@@ -598,8 +598,10 @@ export function parseDanishClosureText(rawText, fileName = '') {
     const b = normalizeStreetToken(rawB);
     if (isLikelyNoiseStreet(a) || isLikelyNoiseStreet(b)) continue;
     if (a.toLowerCase() === b.toLowerCase()) continue;
-    // Never treat two detour-only roads (e.g. "omkørselsmulighed via Holmegårdsvej og Kløvermarksvej") as the closed junction!
+    // Never treat two detour-only roads (or a pair right after "omkørsel..." / "omlægning...") as the closed junction!
     if (detourSet.has(a.toLowerCase()) && detourSet.has(b.toLowerCase())) continue;
+    const beforeJunc = filtered.slice(Math.max(0, (jm.index || 0) - 85), jm.index || 0);
+    if (/(?:omk[øoae]rs|omlæg)/i.test(beforeJunc)) continue;
     if (
       betweenStreets &&
       ((betweenStreets.fromStreet.toLowerCase() === a.toLowerCase() && betweenStreets.toStreet.toLowerCase() === b.toLowerCase()) ||
