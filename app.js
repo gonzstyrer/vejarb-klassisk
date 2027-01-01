@@ -130,27 +130,175 @@ function getPreferredRegion() {
   return localStorage.getItem(REGION_STORAGE) || 'nordjylland';
 }
 
-function buildBasemapLayer(mode) {
+const dfWmsCache = new Map();
+let basemapSeq = 0;
+
+function extractXmlText(xml, tag) {
+  const m = String(xml || '').match(new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, 'i'));
+  return m ? m[1].trim() : '';
+}
+
+function extractCapabilitiesLayerNames(xml) {
+  const names = [];
+  const seen = new Set();
+  for (const m of String(xml || '').matchAll(/<Layer\b[^>]*>[\s\S]{0,600}?<Name>([^<]+)<\/Name>/gi)) {
+    const n = m[1].trim();
+    if (!n || seen.has(n)) continue;
+    seen.add(n);
+    names.push(n);
+  }
+  return names;
+}
+
+async function testDataforsyningenWmsTile({ url, layers, version, format, paramName, token }) {
+  const crsKey = version === '1.3.0' ? 'CRS' : 'SRS';
+  const qs = new URLSearchParams({
+    SERVICE: 'WMS',
+    REQUEST: 'GetMap',
+    VERSION: version,
+    LAYERS: layers,
+    STYLES: '',
+    FORMAT: format,
+    TRANSPARENT: 'false',
+    WIDTH: '64',
+    HEIGHT: '64',
+    [crsKey]: 'EPSG:3857',
+    BBOX: '1102000,7768000,1106000,7772000',
+    [paramName]: token,
+  });
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const resp = await fetch(`${url}?${qs.toString()}`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (resp.ok && ct.startsWith('image/')) {
+      return { ok: true, status: resp.status };
+    }
+    const body = ct.includes('xml') || ct.includes('text') || ct.includes('json') ? await resp.text() : '';
+    const xmlErr = extractXmlText(body, 'ServiceException') || extractXmlText(body, 'ows:ExceptionText') || body.slice(0, 120).trim();
+    return { ok: false, status: resp.status, ct, error: xmlErr };
+  } catch (err) {
+    return { ok: false, status: 0, error: err?.message || 'Netværksfejl' };
+  }
+}
+
+async function resolveDataforsyningenWms(mode, dfToken) {
+  const cacheKey = `${mode}|${dfToken}`;
+  if (dfWmsCache.has(cacheKey)) return dfWmsCache.get(cacheKey);
+
+  const format = mode === 'df-skaerm' ? 'image/png' : 'image/jpeg';
+  const candidates =
+    mode === 'df-skaerm'
+      ? [
+          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'dtk_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'topo_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/topo_skaermkort_DAF', layers: 'dtk_skaermkort', version: '1.1.1' },
+          { url: 'https://api.dataforsyningen.dk/topo_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/wms/dtk_skaermkort', layers: 'dtk_skaermkort', version: '1.3.0' },
+        ]
+      : [
+          { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar_12_5', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/orto_foraar_DAF', layers: 'orto_foraar', version: '1.1.1' },
+          { url: 'https://api.dataforsyningen.dk/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
+          { url: 'https://api.dataforsyningen.dk/wms/orto_foraar', layers: 'orto_foraar', version: '1.3.0' },
+        ];
+
+  let lastErr = null;
+  let paramName = 'token';
+  const probedCaps = new Set();
+
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    let probe = await testDataforsyningenWmsTile({ ...cand, format, paramName, token: dfToken });
+
+    // If first endpoint rejects 'token' with 401, test 'apikey' once before failing auth
+    if (!probe.ok && probe.status === 401 && i === 0 && paramName === 'token') {
+      const alt = await testDataforsyningenWmsTile({ ...cand, format, paramName: 'apikey', token: dfToken });
+      if (alt.ok || alt.status !== 401) {
+        paramName = 'apikey';
+        probe = alt;
+      }
+    }
+
+    if (probe.ok) {
+      const resolved = { ok: true, ...cand, format, paramName };
+      dfWmsCache.set(cacheKey, resolved);
+      return resolved;
+    }
+    lastErr = { ...probe, url: cand.url };
+
+    // If endpoint accepted auth (HTTP 200 XML ServiceException) but rejected layer name, inspect GetCapabilities once
+    if (probe.status === 200 && !probedCaps.has(cand.url)) {
+      probedCaps.add(cand.url);
+      try {
+        const capUrl = `${cand.url}?SERVICE=WMS&REQUEST=GetCapabilities&${paramName}=${encodeURIComponent(dfToken)}`;
+        const capResp = await fetch(capUrl);
+        if (capResp.ok) {
+          const capXml = await capResp.text();
+          const capLayers = extractCapabilitiesLayerNames(capXml);
+          for (const capLayer of capLayers.slice(0, 4)) {
+            if (capLayer === cand.layers) continue;
+            const capProbe = await testDataforsyningenWmsTile({
+              url: cand.url,
+              layers: capLayer,
+              version: cand.version,
+              format,
+              paramName,
+              token: dfToken,
+            });
+            if (capProbe.ok) {
+              const resolved = { ok: true, url: cand.url, layers: capLayer, version: cand.version, format, paramName };
+              dfWmsCache.set(cacheKey, resolved);
+              return resolved;
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // Stop early on hard auth failure across primary endpoint (avoid spamming 401/403)
+    if (i === 0 && (probe.status === 401 || probe.status === 403)) break;
+  }
+
+  let reason = 'ukendt fejl';
+  if (lastErr?.status === 401) {
+    reason = 'nøglen blev afvist (HTTP 401 — tjek at hele API-nøglen er kopieret uden mellemrum, og at den ikke er udløbet)';
+  } else if (lastErr?.status === 403) {
+    reason = 'adgang nægtet (HTTP 403 — tjek at Skærmkort / Ortofoto er slået til på nøglen)';
+  } else if (lastErr?.status === 404) {
+    reason = 'tjenesten blev ikke fundet (HTTP 404)';
+  } else if (lastErr?.error) {
+    reason = `WMS-svar (${lastErr.status || 'fejl'}): ${lastErr.error}`;
+  }
+  const fail = { ok: false, status: lastErr?.status || 0, reason };
+  return fail;
+}
+
+function buildBasemapLayer(mode, dfCfg = null) {
   const dfToken = getDataforsyningenToken();
-  if (mode === 'df-skaerm' && dfToken) {
-    return L.tileLayer.wms(`https://api.dataforsyningen.dk/topo_skaermkort_DAF?token=${encodeURIComponent(dfToken)}`, {
-      layers: 'dtk_skaermkort',
-      format: 'image/png',
+  if (mode === 'df-skaerm' && dfToken && dfCfg?.ok) {
+    return L.tileLayer.wms(dfCfg.url, {
+      layers: dfCfg.layers,
+      format: dfCfg.format || 'image/png',
       transparent: false,
-      version: '1.1.1',
+      version: dfCfg.version || '1.3.0',
+      [dfCfg.paramName || 'token']: dfToken,
       maxZoom: 20,
-      attribution: '&copy; Dataforsyningen (Skærmkort)',
+      attribution: '&copy; Klimadatastyrelsen / Dataforsyningen (Skærmkort, CC BY 4.0)',
     });
   }
   if (mode === 'aerial') {
-    if (dfToken) {
-      return L.tileLayer.wms(`https://api.dataforsyningen.dk/orto_foraar_DAF?token=${encodeURIComponent(dfToken)}`, {
-        layers: 'orto_foraar',
-        format: 'image/jpeg',
+    if (dfToken && dfCfg?.ok) {
+      return L.tileLayer.wms(dfCfg.url, {
+        layers: dfCfg.layers,
+        format: dfCfg.format || 'image/jpeg',
         transparent: false,
-        version: '1.1.1',
+        version: dfCfg.version || '1.3.0',
+        [dfCfg.paramName || 'token']: dfToken,
         maxZoom: 21,
-        attribution: '&copy; Dataforsyningen (Ortofoto)',
+        attribution: '&copy; Klimadatastyrelsen / Dataforsyningen (Ortofoto, CC BY 4.0)',
       });
     }
     return L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
@@ -164,20 +312,43 @@ function buildBasemapLayer(mode) {
   });
 }
 
-function setBasemap(mode) {
+async function setBasemap(mode) {
+  const seq = ++basemapSeq;
   const dfToken = getDataforsyningenToken();
   if (mode === 'df-skaerm' && !dfToken) {
     setStatus('DK Skærmkort kræver et gratis token fra dataforsyningen.dk — åbner Indstillinger.', false);
     openSettingsDialog();
     return;
   }
+
+  let dfCfg = null;
+  if ((mode === 'df-skaerm' || mode === 'aerial') && dfToken) {
+    setStatus(`Forbinder til Dataforsyningen (${mode === 'df-skaerm' ? 'DK Skærmkort' : 'Ortofoto'})...`);
+    dfCfg = await resolveDataforsyningenWms(mode, dfToken);
+    if (seq !== basemapSeq) return;
+    if (!dfCfg.ok) {
+      if (mode === 'df-skaerm') {
+        setStatus(`Kunne ikke hente DK Skærmkort fra Dataforsyningen: ${dfCfg.reason}`, true);
+        return;
+      }
+      setStatus(`Kunne ikke hente Dataforsyningen Ortofoto (${dfCfg.reason}) — viser Esri Satellitfoto i stedet.`, true);
+    }
+  }
+
   if (currentBaseLayer) map.removeLayer(currentBaseLayer);
-  currentBaseLayer = buildBasemapLayer(mode).addTo(map);
+  currentBaseLayer = buildBasemapLayer(mode, dfCfg).addTo(map);
   state.activeBasemap = mode;
   $('btn-map-osm')?.classList.toggle('active', mode === 'osm');
   $('btn-map-df-skaerm')?.classList.toggle('active', mode === 'df-skaerm');
   $('btn-map-aerial')?.classList.toggle('active', mode === 'aerial');
-  if (mode === 'aerial' && !dfToken) {
+
+  if (dfCfg?.ok) {
+    setStatus(
+      mode === 'df-skaerm'
+        ? `Viser DK Skærmkort (${dfCfg.layers}, WMS ${dfCfg.version}).`
+        : `Viser 12,5 cm dansk Ortofoto (${dfCfg.layers}, WMS ${dfCfg.version}).`
+    );
+  } else if (mode === 'aerial' && !dfToken) {
     setStatus('Viser gratis Esri Satellitfoto (indsæt gratis Dataforsyningen-token i Indstillinger for 12,5 cm dansk Ortofoto).');
   }
 }
@@ -1869,6 +2040,7 @@ $('btn-save-settings')?.addEventListener('click', () => {
   const token = ($('df-token-input')?.value || '').trim();
   if (token) localStorage.setItem(DF_TOKEN_STORAGE, token);
   else localStorage.removeItem(DF_TOKEN_STORAGE);
+  dfWmsCache.clear();
   const regVal = $('region-select')?.value || 'nordjylland';
   localStorage.setItem(REGION_STORAGE, regVal);
   $('settings-dialog')?.close();
