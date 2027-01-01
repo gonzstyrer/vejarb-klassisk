@@ -17,6 +17,7 @@ import {
   extractMapPlaceCandidates,
   snapCoordToNamedRoadOsm,
   findOsmIntersection,
+  lookupHouseAddress,
   setGeoCacheHooks,
 } from '../dk-parser.js';
 import {
@@ -39,6 +40,7 @@ import {
   getPlanCornerLatLons,
   selectBestAutoTransform,
   projectClosureThroughTransform,
+  matchPlanImageToBasemap,
 } from '../geo-overlay.js';
 import {
   rgbToHsv,
@@ -638,6 +640,8 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     'region-select',
     'btn-analyze-classic',
     'btn-force-ocr',
+    'btn-auto-overlay',
+    'btn-auto-overlay-split',
     'btn-start-calibrate',
     'btn-new-closure-seg',
     'btn-mode-pan',
@@ -681,6 +685,142 @@ await test('shared-routes.js og shared-zip.js fungerer i vejarb-klassisk namespa
     legs: [{ steps: [{ name: 'Tværvej A', distance: 380 }, { name: 'Hovedvej B', distance: 1000 }] }],
   };
   assert.ok(polyLengthM(trimOsrmRouteToPreferredRoad(fakeOsrm, 'Hovedvej B'), 57.0399) > 940);
+});
+
+await test('lookupHouseAddress afviser forkerte vejnavne (fx Sønder Truevej ved søgning på Nordre Truevej)', async () => {
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('photon.komoot.io')) {
+        return {
+          ok: true,
+          json: async () => ({
+            features: [
+              {
+                geometry: { coordinates: [9.821, 56.723] },
+                properties: {
+                  countrycode: 'DK',
+                  street: 'Sønder Truevej',
+                  housenumber: '3',
+                  postcode: '9500',
+                  city: 'Hobro',
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('nominatim.openstreetmap.org')) {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              lat: '56.723',
+              lon: '9.821',
+              display_name: 'Sønder Truevej 3, 9500 Hobro',
+              address: { road: 'Sønder Truevej', house_number: '3', postcode: '9500', town: 'Hobro' },
+            },
+          ],
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const hit = await lookupHouseAddress('Nordre Truevej', '3', {
+      city: 'Vebbestrup',
+      regionId: 'nordjylland',
+      requireExactHouse: true,
+    });
+    assert.equal(hit, null, 'Må aldrig returnere Sønder Truevej 3 når der søges på Nordre Truevej 3');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gule skilte og hvid titelblok — og afviser støjkort', () => {
+  const bw = 400;
+  const bh = 400;
+  const baseData = new Uint8ClampedArray(bw * bh * 4);
+  const paintRect = (buf, w, h, x0, y0, x1, y1, r, g, b) => {
+    for (let y = Math.max(0, y0); y < Math.min(h, y1); y++) {
+      for (let x = Math.max(0, x0); x < Math.min(w, x1); x++) {
+        const o = (y * w + x) * 4;
+        buf[o] = r;
+        buf[o + 1] = g;
+        buf[o + 2] = b;
+        buf[o + 3] = 255;
+      }
+    }
+  };
+  const drawLine = (buf, w, h, x0, y0, x1, y1, thick, r, g, b) => {
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1) * 2;
+    for (let s = 0; s <= steps; s++) {
+      const x = Math.round(x0 + ((x1 - x0) * s) / steps);
+      const y = Math.round(y0 + ((y1 - y0) * s) / steps);
+      paintRect(buf, w, h, x - thick, y - thick, x + thick + 1, y + thick + 1, r, g, b);
+    }
+  };
+
+  // Synthetic basemap: warm beige land + distinct non-symmetric road network + lake
+  paintRect(baseData, bw, bh, 0, 0, bw, bh, 242, 239, 233);
+  paintRect(baseData, bw, bh, 220, 90, 290, 155, 170, 211, 223); // lake
+  paintRect(baseData, bw, bh, 95, 225, 165, 285, 198, 227, 175); // forest
+  drawLine(baseData, bw, bh, 20, 180, 380, 235, 3, 185, 180, 170);
+  drawLine(baseData, bw, bh, 170, 15, 205, 385, 3, 180, 175, 165);
+  drawLine(baseData, bw, bh, 70, 80, 330, 320, 2, 195, 190, 180);
+  drawLine(baseData, bw, bh, 80, 310, 320, 110, 2, 190, 185, 175);
+  drawLine(baseData, bw, bh, 110, 130, 260, 145, 2, 185, 180, 175);
+  drawLine(baseData, bw, bh, 145, 240, 295, 260, 2, 185, 180, 175);
+
+  // Extract a cropped sub-region (x: 80..320, y: 100..280 => 240x180) as plan and add red closure + yellow signs + white title block
+  const sx = 80;
+  const sy = 100;
+  const pw = 240;
+  const ph = 180;
+  const planData = new Uint8ClampedArray(pw * ph * 4);
+  for (let y = 0; y < ph; y++) {
+    for (let x = 0; x < pw; x++) {
+      const so = ((sy + y) * bw + (sx + x)) * 4;
+      const po = (y * pw + x) * 4;
+      planData[po] = Math.min(248, baseData[so] + 4);
+      planData[po + 1] = Math.min(248, baseData[so + 1] + 2);
+      planData[po + 2] = Math.max(0, baseData[so + 2] - 3);
+      planData[po + 3] = 255;
+    }
+  }
+  // Add red closure arrow, yellow detour sign, and solid-white bottom-left title block
+  drawLine(planData, pw, ph, 55, 65, 135, 95, 3, 225, 25, 25);
+  paintRect(planData, pw, ph, 115, 28, 145, 44, 245, 220, 30);
+  paintRect(planData, pw, ph, 0, 132, 72, 180, 255, 255, 255);
+
+  const c = latLonToMercator(56.73, 9.82);
+  const mercBounds = { minX: c.x - 4000, maxX: c.x + 4000, minY: c.y - 4000, maxY: c.y + 4000 };
+  const res = matchPlanImageToBasemap(
+    { width: pw, height: ph, data: planData },
+    { width: bw, height: bh, data: baseData },
+    mercBounds
+  );
+  assert.ok(res && res.transform, 'Skal finde et sikkert billedmatch for nord-op kort trods røde/gule skilte og titelblok');
+  assert.ok(res.score >= 0.45 && res.psr >= 5.5, `Forventede høj score/PSR, fik score=${res.score}, psr=${res.psr}`);
+
+  // Check predicted center of plan against ground-truth center in Mercator
+  const predCenter = planToLatLon(res.transform, 0.5, 0.5);
+  const predM = latLonToMercator(predCenter.lat, predCenter.lon);
+  const trueX = mercBounds.minX + ((sx + pw / 2) / bw) * (mercBounds.maxX - mercBounds.minX);
+  const trueY = mercBounds.maxY - ((sy + ph / 2) / bh) * (mercBounds.maxY - mercBounds.minY);
+  const errM = Math.hypot(predM.x - trueX, predM.y - trueY);
+  assert.ok(errM < 60, `Forventede centerfejl < 60 m i Mercator, fik ${errM.toFixed(1)} m`);
+
+  // Negative control: completely different basemap with orthogonal hatching must return null
+  const noiseBase = new Uint8ClampedArray(bw * bh * 4);
+  paintRect(noiseBase, bw, bh, 0, 0, bw, bh, 242, 239, 233);
+  for (let i = 20; i < bw; i += 37) drawLine(noiseBase, bw, bh, i, 0, i, bh - 1, 2, 180, 180, 180);
+  const negRes = matchPlanImageToBasemap(
+    { width: pw, height: ph, data: planData },
+    { width: bw, height: bh, data: noiseBase },
+    mercBounds
+  );
+  assert.equal(negRes, null, 'Skal afvise et helt andet baggrundskort (0 falske positiver)');
 });
 
 console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);

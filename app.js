@@ -10,7 +10,7 @@ import {
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20261231g';
+} from './dk-parser.js?v=20270101d';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
@@ -18,6 +18,7 @@ import {
   runDanishOcrOnCanvas,
 } from './doc-extract.js?v=20261231g';
 import {
+  latLonToMercator,
   computeHelmertTransform,
   computeAffineTransform,
   planToLatLon,
@@ -25,7 +26,8 @@ import {
   selectBestAutoTransform,
   projectClosureThroughTransform,
   createRotatedPlanLeafletLayer,
-} from './geo-overlay.js?v=20261231g';
+  matchPlanImageToBasemap,
+} from './geo-overlay.js?v=20270101d';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -1271,6 +1273,258 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
   setStatus(`Overførte ${projectedSegs.length} spærret strækning(er) (${lenM} m) fra skilteplanen og snappede til vejnettet — træk i de røde prikker for at finjustere.`);
 }
 
+// --- 100 % AI-free Automatic Image-to-Basemap Overlay Alignment ---
+function loadCorsImage(url, timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
+    img.src = url;
+  });
+}
+
+async function fetchOsmBasemapForMatching(center, halfSpanMercM, zoom) {
+  const world = 20037508.342789244 * 2;
+  const n = Math.pow(2, zoom);
+  const mercToTile = (mx, my) => ({
+    tx: ((mx + world / 2) / world) * n,
+    ty: ((world / 2 - my) / world) * n,
+  });
+  const tileToMerc = (tx, ty) => ({
+    mx: (tx / n) * world - world / 2,
+    my: world / 2 - (ty / n) * world,
+  });
+
+  const c = latLonToMercator(center.lat, center.lon);
+  const tl = mercToTile(c.x - halfSpanMercM, c.y + halfSpanMercM);
+  const br = mercToTile(c.x + halfSpanMercM, c.y - halfSpanMercM);
+  const minTx = Math.floor(tl.tx);
+  const maxTx = Math.floor(br.tx);
+  const minTy = Math.floor(tl.ty);
+  const maxTy = Math.floor(br.ty);
+  const cols = maxTx - minTx + 1;
+  const rows = maxTy - minTy + 1;
+  if (cols <= 0 || rows <= 0 || cols * rows > 36) return null;
+
+  const jobs = [];
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const url = `https://tile.openstreetmap.org/${zoom}/${tx}/${ty}.png`;
+      jobs.push(loadCorsImage(url).then((img) => ({ tx, ty, img })));
+    }
+  }
+  const tiles = await Promise.all(jobs);
+  const loadedCount = tiles.filter((t) => t.img).length;
+  if (loadedCount < Math.ceil(tiles.length * 0.75)) return null;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = cols * 256;
+  canvas.height = rows * 256;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#f2efe9';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (const t of tiles) {
+    if (t.img) ctx.drawImage(t.img, (t.tx - minTx) * 256, (t.ty - minTy) * 256);
+  }
+  try {
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const nw = tileToMerc(minTx, minTy);
+    const se = tileToMerc(maxTx + 1, maxTy + 1);
+    return {
+      imgData,
+      mercBounds: { minX: nw.mx, maxX: se.mx, minY: se.my, maxY: nw.my },
+      source: 'OpenStreetMap',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDfWmsBasemapForMatching(center, halfSpanMercM) {
+  const dfToken = getDataforsyningenToken();
+  if (!dfToken) return null;
+  const dfCfg = await resolveDataforsyningenWms('df-skaerm', dfToken);
+  if (!dfCfg?.ok) return null;
+
+  const c = latLonToMercator(center.lat, center.lon);
+  const minX = c.x - halfSpanMercM;
+  const maxX = c.x + halfSpanMercM;
+  const minY = c.y - halfSpanMercM;
+  const maxY = c.y + halfSpanMercM;
+  const crsKey = dfCfg.version === '1.3.0' ? 'CRS' : 'SRS';
+  // Prefer pure Basis_kort without text clutter when using forvaltning2
+  const cleanLayers = dfCfg.url.includes('/wms/forvaltning2') ? 'Basis_kort' : dfCfg.layers;
+  const qs = new URLSearchParams({
+    SERVICE: 'WMS',
+    REQUEST: 'GetMap',
+    VERSION: dfCfg.version || '1.3.0',
+    LAYERS: cleanLayers,
+    STYLES: '',
+    FORMAT: dfCfg.format || 'image/png',
+    TRANSPARENT: 'false',
+    WIDTH: '512',
+    HEIGHT: '512',
+    [crsKey]: 'EPSG:3857',
+    BBOX: `${minX},${minY},${maxX},${maxY}`,
+    [dfCfg.paramName || 'token']: dfToken,
+  });
+  const img = await loadCorsImage(`${dfCfg.url}?${qs.toString()}`, 7000);
+  if (!img) return null;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#f6f4ef';
+  ctx.fillRect(0, 0, 512, 512);
+  ctx.drawImage(img, 0, 0, 512, 512);
+  try {
+    return {
+      imgData: ctx.getImageData(0, 0, 512, 512),
+      mercBounds: { minX, maxX, minY, maxY },
+      source: 'DK Skærmkort',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getDownscaledPlanImageData(planCanvas, maxWidth = 1000) {
+  if (!planCanvas?.width || !planCanvas?.height) return null;
+  if (planCanvas.width <= maxWidth) {
+    return planCanvas.getContext('2d')?.getImageData(0, 0, planCanvas.width, planCanvas.height) || null;
+  }
+  const scale = maxWidth / planCanvas.width;
+  const tmp = document.createElement('canvas');
+  tmp.width = Math.round(planCanvas.width * scale);
+  tmp.height = Math.round(planCanvas.height * scale);
+  const ctx = tmp.getContext('2d');
+  ctx.drawImage(planCanvas, 0, 0, tmp.width, tmp.height);
+  return ctx.getImageData(0, 0, tmp.width, tmp.height);
+}
+
+async function tryImageBasedAutoOverlay(active, center, { preferRegional = false, onProgress = null } = {}) {
+  if (!active?.canvas || !center || !Number.isFinite(center.lat) || !Number.isFinite(center.lon)) return null;
+  const planImgData = getDownscaledPlanImageData(active.canvas, 1000);
+  if (!planImgData) return null;
+
+  const scales = preferRegional
+    ? [
+        { label: 'oversigtskort', halfSpanMercM: 7500, zoom: 13 },
+        { label: 'mellemskala', halfSpanMercM: 3500, zoom: 14 },
+        { label: 'bykort', halfSpanMercM: 1600, zoom: 15 },
+      ]
+    : [
+        { label: 'bykort', halfSpanMercM: 1600, zoom: 15 },
+        { label: 'mellemskala', halfSpanMercM: 3500, zoom: 14 },
+        { label: 'oversigtskort', halfSpanMercM: 7500, zoom: 13 },
+      ];
+
+  let best = null;
+  const qualityOf = (m) => (m ? m.score * Math.min(1.5, m.psr / 6) : -1);
+
+  for (const sc of scales) {
+    onProgress?.(`Prøver automatisk billedmatch (${sc.label})...`);
+    let base = await fetchOsmBasemapForMatching(center, sc.halfSpanMercM, sc.zoom);
+    let m = base ? matchPlanImageToBasemap(planImgData, base.imgData, base.mercBounds) : null;
+    if (!m && getDataforsyningenToken()) {
+      const dfBase = await fetchDfWmsBasemapForMatching(center, sc.halfSpanMercM);
+      if (dfBase) {
+        const dfMatch = matchPlanImageToBasemap(planImgData, dfBase.imgData, dfBase.mercBounds);
+        if (dfMatch) {
+          m = dfMatch;
+          base = dfBase;
+        }
+      }
+    }
+    if (m && qualityOf(m) > qualityOf(best)) {
+      best = { ...m, scaleLabel: sc.label, source: base?.source || 'OpenStreetMap' };
+    }
+    // Early stop when we already have a rock-solid match
+    if (best && best.score >= 0.55 && best.psr >= 7.0) break;
+  }
+
+  return best;
+}
+
+async function runAutoOverlayAlignment() {
+  const active = state.plans[state.activePlanIdx];
+  if (!active?.canvas) {
+    setStatus('Upload en skilteplan (PDF eller billede) først for at bruge Auto-overlay.', true);
+    return;
+  }
+  const mapCtr = map.getCenter();
+  const center =
+    state.lastResolved?.center ||
+    (state.closurePts.length ? { lat: state.closurePts[0][0], lon: state.closurePts[0][1] } : null) ||
+    { lat: mapCtr.lat, lon: mapCtr.lng };
+
+  const btn1 = $('btn-auto-overlay');
+  const btn2 = $('btn-auto-overlay-split');
+  if (btn1) btn1.disabled = true;
+  if (btn2) btn2.disabled = true;
+
+  try {
+    const pageAspect =
+      active.textInfo?.pageWidth && active.textInfo?.pageHeight
+        ? active.textInfo.pageWidth / active.textInfo.pageHeight
+        : active.canvas.width / Math.max(1, active.canvas.height);
+
+    // 1. Try PDF/OCR map-label Helmert first (supports rotated plans too)
+    if ((active.textInfo?.mapLabels?.length || 0) >= 2) {
+      setStatus('Prøver automatisk kortmatch ud fra vej- og bynavne på planen...');
+      try {
+        const matched = await findAnchorPairsFromPdfLabels(active.textInfo.mapLabels, center, {
+          municipality: state.lastResolved?.municipality,
+          postcode: state.lastResolved?.postcode,
+        });
+        const labelTf = selectBestAutoTransform(matched, { aspect: pageAspect });
+        if (labelTf) {
+          activatePlanOverlay(labelTf, `Automatisk kortmatch (${labelTf.matchedPair.join(' + ')})`, {
+            autoProjectCv: state.closureSegments.length === 0,
+          });
+          return;
+        }
+      } catch {}
+    }
+
+    // 2. Classical multi-scale oriented edge correlation against OSM / DK Skærmkort
+    const preferRegional = Boolean(
+      state.lastParsed?.betweenPlaces ||
+        (state.lastParsed?.distanceMeters || 0) >= 1200 ||
+        (active.cvResult?.yellowSigns?.length || 0) >= 6
+    );
+    const imgMatch = await tryImageBasedAutoOverlay(active, center, {
+      preferRegional,
+      onProgress: (msg) => setStatus(msg),
+    });
+
+    if (imgMatch?.transform) {
+      activatePlanOverlay(imgMatch.transform, `Automatisk billedmatch (${imgMatch.source})`, {
+        autoProjectCv: state.closureSegments.length === 0,
+      });
+      return;
+    }
+
+    setStatus(
+      'Kunne ikke matche skilteplanen automatisk (fx roteret kort, luftfoto eller andet område). Panorér evt. hen over byen og prøv igen, eller brug "🎯 2-punkts overlay".',
+      false
+    );
+  } finally {
+    if (btn1) btn1.disabled = false;
+    if (btn2) btn2.disabled = false;
+  }
+}
+
 // --- File Upload & PDF/Image Loading ---
 function renderPlanThumbs() {
   const strip = $('plan-thumbs-strip');
@@ -1563,10 +1817,12 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
       drawPlanOverlayMarkers();
 
       // Step B: Smart local Danish OCR — also run when PDF text only has a short header
-      // without postcode/city or < 2 street names (so raster map labels like city & cross streets are read!)
+      // without postcode/city or < 2 street names (skip when PDF text already gives an explicit town-to-town bus detour like "Omkørsel Valsgaard-Hobro"!)
       const prelimParsed = parseDanishClosureText([extraText, active.textInfo?.titleBlockText, pdfText].filter(Boolean).join('\n'), active.fileName || '');
+      const hasExplicitPlaces = Boolean(prelimParsed.betweenPlaces && pdfChars >= 80);
       const needsMapOcr =
         !extraText &&
+        !hasExplicitPlaces &&
         (pdfChars < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2));
 
       if ((forceOcr || needsMapOcr) && active.canvas) {
@@ -1674,6 +1930,27 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
           activatePlanOverlay(autoTf, autoOverlayLabel, {
             autoProjectCv: shouldAutoProject,
             requireSnap: (isImplicitCross && state.closureSegments.length > 0) || (!autoTf.verifiedInliers && isNorthUpPlacePair),
+          });
+        }
+      } catch {}
+    }
+
+    // Fallback: Classical multi-scale oriented edge matching against basemap tiles (north-up plans)
+    if (!autoOverlayLabel && active?.canvas && resolved.center) {
+      try {
+        const preferRegional = Boolean(
+          parsed.betweenPlaces ||
+            (parsed.distanceMeters || 0) >= 1200 ||
+            (active.cvResult?.yellowSigns?.length || 0) >= 6
+        );
+        const imgMatch = await tryImageBasedAutoOverlay(active, resolved.center, {
+          preferRegional,
+          onProgress: (m) => setStatus(m),
+        });
+        if (imgMatch?.transform) {
+          autoOverlayLabel = `Automatisk billedmatch (${imgMatch.source})`;
+          activatePlanOverlay(imgMatch.transform, autoOverlayLabel, {
+            autoProjectCv: state.closureSegments.length === 0,
           });
         }
       } catch {}
@@ -2194,6 +2471,8 @@ $('btn-plan-zoom-out')?.addEventListener('click', () => {
 $('btn-plan-rotate')?.addEventListener('click', () => rotatePlanCompare(90));
 $('btn-plan-zoom-reset')?.addEventListener('click', resetPlanCompareView);
 
+$('btn-auto-overlay')?.addEventListener('click', runAutoOverlayAlignment);
+$('btn-auto-overlay-split')?.addEventListener('click', runAutoOverlayAlignment);
 $('btn-start-calibrate')?.addEventListener('click', startCalibration);
 $('btn-start-calibrate-split')?.addEventListener('click', startCalibration);
 $('btn-recalibrate')?.addEventListener('click', startCalibration);

@@ -1117,21 +1117,49 @@ function filterByPostcode(hits, postcode) {
   return sameRegion.length ? sameRegion : hits;
 }
 
+function normalizeStreetCompare(s) {
+  return normalizeStreetToken(s)
+    .toLowerCase()
+    .replace(/allé/g, 'alle')
+    .replace(/\./g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export async function lookupHouseAddress(streetName, houseNo, { postcode = '', city = '', regionId = 'dk', requireExactHouse = false } = {}) {
   const st = normalizeStreetToken(streetName);
   const nr = String(houseNo || '').trim().toUpperCase();
   if (!st || !nr) return null;
   const effRegion = postcode || city ? 'dk' : regionId;
   const variants = [st, ...danishSpellingVariants(st)];
+  const allowedNorms = new Set(variants.map(normalizeStreetCompare));
+  const matchesStreet = (h) => {
+    const hn = normalizeStreetCompare(h?.name || '');
+    return Boolean(hn && allowedNorms.has(hn));
+  };
   let fallbackHit = null;
   for (const candSt of variants) {
     const q = [candSt, nr, postcode, city].filter(Boolean).join(' ');
-    let hits = filterByPostcode(await photonSearchDk(q, 8, { regionId: effRegion }), postcode);
+    let hits = filterByPostcode(await photonSearchDk(q, 8, { regionId: effRegion }), postcode).filter(matchesStreet);
     let exact = hits.find((h) => h.houseNo.toUpperCase() === nr);
     if (!exact) {
-      const nomHits = filterByPostcode(await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }), postcode);
+      const nomHits = filterByPostcode(
+        await nominatimSearchDk(q, 8, { regionId: effRegion, bounded: effRegion !== 'dk' }),
+        postcode
+      ).filter(matchesStreet);
       exact = nomHits.find((h) => h.houseNo.toUpperCase() === nr);
       if (!hits.length) hits = nomHits;
+    }
+    // If village/city name differed from OSM postal town (e.g. village "Vebbestrup" vs postal town "9500 Hobro"),
+    // retry exact house number without city inside regionId!
+    if (!exact && city && !postcode) {
+      const qNoCity = `${candSt} ${nr}`;
+      const rHits = (await photonSearchDk(qNoCity, 8, { regionId })).filter(matchesStreet);
+      exact = rHits.find((h) => h.houseNo.toUpperCase() === nr);
+      if (!exact) {
+        const nHits = (await nominatimSearchDk(qNoCity, 8, { regionId, bounded: regionId !== 'dk' })).filter(matchesStreet);
+        exact = nHits.find((h) => h.houseNo.toUpperCase() === nr);
+      }
     }
     if (exact) return exact;
     if (!fallbackHit && hits[0]) fallbackHit = hits[0];
@@ -2312,17 +2340,61 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
   // Strategy 1: House number interval (e.g. "Bredgade mellem nr. 10 og 24, 9610 Nørager", "Ndr Truevej 3-23")
   if (parsed.houseNumberRange) {
     const st = primaryStreet || parsed.houseNumberRange.street;
-    report(`Slår husnumre ${st} nr. ${parsed.houseNumberRange.from} og ${parsed.houseNumberRange.to} op i OpenStreetMap...`);
-    const [pA, pB] = await Promise.all([
-      lookupHouseAddress(st, parsed.houseNumberRange.from, { postcode, city, regionId }),
-      lookupHouseAddress(st, parsed.houseNumberRange.to, { postcode, city, regionId }),
-    ]);
+    const fromNr = parsed.houseNumberRange.from;
+    const toNr = parsed.houseNumberRange.to;
+    report(`Slår husnumre ${st} nr. ${fromNr} og ${toNr} op i OpenStreetMap...`);
+
+    const lookupRangeEnd = async (nrStr) => {
+      const exact = await lookupHouseAddress(st, nrStr, { postcode, city, regionId, requireExactHouse: true });
+      if (exact) return exact;
+      // If an exact Danish house number is missing from OSM (e.g. Nordre Truevej 3), try closest same-street neighbor (±2, ±1, ±4)
+      const num = parseInt(nrStr, 10);
+      if (Number.isFinite(num) && num >= 1) {
+        const offsets = [-2, 2, -1, 1, 4, -4];
+        for (const d of offsets) {
+          const alt = num + d;
+          if (alt < 1 || String(alt) === String(fromNr) || String(alt) === String(toNr)) continue;
+          const nearHit = await lookupHouseAddress(st, String(alt), { postcode, city, regionId, requireExactHouse: true });
+          if (nearHit) return nearHit;
+        }
+      }
+      return null;
+    };
+
+    let [pA, pB] = await Promise.all([lookupRangeEnd(fromNr), lookupRangeEnd(toNr)]);
+
+    // If only one house number exists in OSM and the missing number is a low start number (<= 5) with a nearby town anchor
+    // (e.g. "Ndr Truevej 3-23" in Vebbestrup where nr. 23 exists and nr. 1-5 are at the town entrance), snap town anchor onto that road!
+    if ((pA && !pB) || (!pA && pB)) {
+      const found = pA || pB;
+      const missingNum = parseInt(pA ? toNr : fromNr, 10);
+      const roadName = found.name || st;
+      if (cityAnchor && Number.isFinite(missingNum) && missingNum <= 5 && distMetersSimple(cityAnchor, found) <= 1800) {
+        const townSnap = await snapCoordToNamedRoadOsm(cityAnchor, [roadName], 1500, { maxSnapM: 900 });
+        if (townSnap) {
+          const spanM = distMetersSimple(townSnap, found);
+          if (spanM >= 50 && spanM <= 1800) {
+            const townEnd = {
+              lat: townSnap.lat,
+              lon: townSnap.lon,
+              name: roadName,
+              postcode: found.postcode || cityAnchor.postcode || postcode,
+              city: cityAnchor.city || found.city || city,
+              label: `${roadName} (${city})`,
+            };
+            if (!pA) pA = townEnd;
+            else pB = townEnd;
+          }
+        }
+      }
+    }
+
     if (pA && pB) {
       result.method = 'OpenStreetMap husnummer-interval';
       result.confidence = 'high';
-      result.primaryStreet = pA.name || st;
-      result.postcode = pA.postcode || postcode;
-      result.city = pA.city || city;
+      result.primaryStreet = pA.name || pB.name || st;
+      result.postcode = pA.postcode || pB.postcode || postcode;
+      result.city = pA.city || pB.city || city;
       const routed = await routeRoadPolylineOsrm(pA, pB);
       result.endpoints = routed
         ? routed.pts
@@ -2332,6 +2404,25 @@ export async function resolveClosureWithOpenGeo(parsed, { onProgress, regionId =
           ];
       result.center = routed?.mid || { lat: (pA.lat + pB.lat) / 2, lon: (pA.lon + pB.lon) / 2 };
       result.labels = [pA.label, pB.label];
+      return result;
+    }
+
+    // If only one exact house number was found on the right street, center cleanly on it instead of guessing a random road midpoint!
+    const singleFound = pA || pB;
+    if (singleFound) {
+      const roadName = singleFound.name || st;
+      result.method = 'OpenStreetMap husnummer (delvis interval)';
+      result.confidence = 'medium';
+      result.primaryStreet = roadName;
+      result.postcode = singleFound.postcode || postcode;
+      result.city = singleFound.city || city;
+      result.center = { lat: singleFound.lat, lon: singleFound.lon };
+      result.labels = [singleFound.label];
+      const snapped = await snapCoordToNamedRoadOsm(result.center, [roadName], 220);
+      if (snapped && snapped.distFromCoordM <= 120 && Array.isArray(snapped.segment) && snapped.segment.length >= 2) {
+        result.endpoints = snapped.segment;
+      }
+      result.notes.push(`Kun det ene husnummer (${singleFound.label}) fandtes i OpenStreetMap — træk i punkterne for at sætte hele strækningen.`);
       return result;
     }
   }

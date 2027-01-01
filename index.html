@@ -52,6 +52,9 @@
             <span id="split-plan-index" class="zoom-readout">1 / 1</span>
             <button id="btn-split-next" class="btn btn-small btn-secondary" type="button" title="Næste kort (→)">›</button>
           </div>
+          <button id="btn-auto-overlay-split" class="btn btn-small btn-secondary" type="button" title="Prøv automatisk kortmatch oven på baggrundskortet (uden AI)">
+            🧲 Auto-overlay
+          </button>
           <button id="btn-start-calibrate-split" class="btn btn-small btn-primary" type="button" title="Klik 2 fælles punkter på skilteplan og kort for at lægge planen oven på kortet">
             🎯 2-punkts overlay
           </button>
@@ -145,6 +148,9 @@
           <div id="ocr-extra-row" class="action-row hidden">
             <button id="btn-force-ocr" class="btn btn-small btn-secondary" type="button" title="Kør lokal dansk Tesseract OCR på billedet (hvis PDF-tekst mangler)">
               🔤 Kør dansk OCR
+            </button>
+            <button id="btn-auto-overlay" class="btn btn-small btn-secondary" type="button" title="Læg automatisk nord-op skilteplan oven på baggrundskortet (uden AI)">
+              🧲 Auto-overlay
             </button>
             <button id="btn-start-calibrate" class="btn btn-small btn-secondary" type="button" title="Kalibrér skilteplanen oven på kortet med 2 klik-par">
               🎯 2-punkts overlay
@@ -321,6 +327,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20270101c"></script>
+    <script type="module" src="app.js?v=20270101d"></script>
   </body>
 </html>

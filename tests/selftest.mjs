@@ -405,8 +405,10 @@ async function runSingleCase(rec, matchedFile) {
         [textInfo.titleBlockText, textInfo.fullText].filter(Boolean).join('\n'),
         rec.fileName
       );
+      const hasExplicitPlaces = Boolean(prelimParsed.betweenPlaces && textInfo.charCount >= 80);
       const needsMapOcr =
-        textInfo.charCount < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2);
+        !hasExplicitPlaces &&
+        (textInfo.charCount < 30 || (!prelimParsed.postcode && prelimParsed.streetCandidates.length < 2));
 
       const stat = fs.statSync(matchedFile);
       const ocrKey = `${OCR_CACHE_VERSION}|${path.basename(matchedFile)}|${stat.size}`;

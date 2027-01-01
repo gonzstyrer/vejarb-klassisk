@@ -579,3 +579,535 @@ export function createRotatedPlanLeafletLayer(L, imageEl, transform, { opacity =
 
   return new RotatedOverlay(imageEl, transform, { opacity });
 }
+
+// --- Classical Multi-Scale Masked Edge Correlation (100 % AI-free automatic map overlay) ---
+// Aligns north-up Danish roadwork plans (Standardkort / Skærmkort / OSM) directly onto a reference basemap
+// by masking out red closure arrows, yellow detour signs, blue signs, and solid white/black title blocks,
+// then matching road/water/building edge geometry via coarse-to-fine masked ZNCC!
+
+// Detect the main contiguous map viewport inside a PDF page (crops away A4 white margins,
+// Word headers like "Omkørsel...", and right-hand legend/title-block panels).
+function detectPlanMapCrop(imgData) {
+  const srcW = imgData?.width || 0;
+  const srcH = imgData?.height || 0;
+  const src = imgData?.data;
+  if (!srcW || !srcH || !src) return { x0: 0, y0: 0, x1: 1, y1: 1 };
+
+  const gw = 120;
+  const gh = Math.max(40, Math.round((gw * srcH) / srcW));
+  const raw = new Uint8Array(gw * gh);
+  const sxStep = srcW / gw;
+  const syStep = srcH / gh;
+
+  for (let y = 0; y < gh; y++) {
+    const sy0 = Math.floor(y * syStep);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.floor((y + 1) * syStep)));
+    for (let x = 0; x < gw; x++) {
+      const sx0 = Math.floor(x * sxStep);
+      const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.floor((x + 1) * sxStep)));
+      let mapLike = 0;
+      let total = 0;
+      const yInc = Math.max(1, Math.floor((sy1 - sy0) / 3));
+      const xInc = Math.max(1, Math.floor((sx1 - sx0) / 3));
+      for (let sy = sy0; sy < sy1; sy += yInc) {
+        for (let sx = sx0; sx < sx1; sx += xInc) {
+          const off = (sy * srcW + sx) * 4;
+          const r = src[off];
+          const g = src[off + 1];
+          const b = src[off + 2];
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const sat = Math.max(r, g, b) - Math.min(r, g, b);
+          total++;
+          // Map background (OSM #f2efe9, DK Skærmkort #f6f4ef, roads, parks, water) is non-pure-white
+          // Exclude pure white paper (>= 250 low-sat) and pure black text (< 45 low-sat)
+          const isPaper = lum >= 249 && sat < 10;
+          const isBlackText = lum < 45 && sat < 18;
+          if (!isPaper && !isBlackText) mapLike++;
+        }
+      }
+      if (total > 0 && mapLike / total >= 0.45) raw[y * gw + x] = 1;
+    }
+  }
+
+  // Morphological opening (erode then dilate by 1 cell) to drop stray text headers/logos outside the map
+  const eroded = new Uint8Array(gw * gh);
+  for (let y = 1; y < gh - 1; y++) {
+    for (let x = 1; x < gw - 1; x++) {
+      const i = y * gw + x;
+      if (raw[i] && raw[i - 1] && raw[i + 1] && raw[i - gw] && raw[i + gw]) eroded[i] = 1;
+    }
+  }
+  const opened = new Uint8Array(gw * gh);
+  for (let y = 1; y < gh - 1; y++) {
+    for (let x = 1; x < gw - 1; x++) {
+      if (!eroded[y * gw + x]) continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) opened[(y + dy) * gw + (x + dx)] = 1;
+      }
+    }
+  }
+
+  // Largest 4-connected component
+  const visited = new Uint8Array(gw * gh);
+  let bestComp = null;
+  const qx = new Int16Array(gw * gh);
+  const qy = new Int16Array(gw * gh);
+
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const start = y * gw + x;
+      if (!opened[start] || visited[start]) continue;
+      let head = 0;
+      let tail = 0;
+      qx[tail] = x;
+      qy[tail] = y;
+      tail++;
+      visited[start] = 1;
+      let minX = x, maxX = x, minY = y, maxY = y;
+      while (head < tail) {
+        const cx = qx[head];
+        const cy = qy[head];
+        head++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+        for (const [dx, dy] of dirs) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+          const ni = ny * gw + nx;
+          if (opened[ni] && !visited[ni]) {
+            visited[ni] = 1;
+            qx[tail] = nx;
+            qy[tail] = ny;
+            tail++;
+          }
+        }
+      }
+      if (!bestComp || tail > bestComp.count) {
+        bestComp = { count: tail, minX, maxX, minY, maxY };
+      }
+    }
+  }
+
+  if (!bestComp || bestComp.count < gw * gh * 0.1) {
+    return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  }
+  const x0 = Math.max(0, bestComp.minX / gw);
+  const y0 = Math.max(0, bestComp.minY / gh);
+  const x1 = Math.min(1, (bestComp.maxX + 1) / gw);
+  const y1 = Math.min(1, (bestComp.maxY + 1) / gh);
+  const cw = x1 - x0;
+  const ch = y1 - y0;
+  if (cw < 0.2 || ch < 0.2) return { x0: 0, y0: 0, x1: 1, y1: 1 };
+  // Inset slightly (1.5 % of crop) to trim any black border frame around the embedded map image
+  const padX = cw * 0.015;
+  const padY = ch * 0.015;
+  return {
+    x0: x0 + padX,
+    y0: y0 + padY,
+    x1: x1 - padX,
+    y1: y1 - padY,
+  };
+}
+
+function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, crop = null } = {}) {
+  const srcW = imgData?.width || 0;
+  const srcH = imgData?.height || 0;
+  const src = imgData?.data;
+  if (!srcW || !srcH || !src || dstW < 8 || dstH < 8) return null;
+
+  const cropX0 = crop ? Math.floor(crop.x0 * srcW) : 0;
+  const cropY0 = crop ? Math.floor(crop.y0 * srcH) : 0;
+  const cropW = crop ? Math.max(8, Math.round((crop.x1 - crop.x0) * srcW)) : srcW;
+  const cropH = crop ? Math.max(8, Math.round((crop.y1 - crop.y0) * srcH)) : srcH;
+
+  const n = dstW * dstH;
+  const lum = new Float32Array(n);
+  const mask = new Uint8Array(n);
+  mask.fill(1);
+  const whiteFlag = new Uint8Array(n);
+
+  const sxStep = cropW / dstW;
+  const syStep = cropH / dstH;
+
+  for (let y = 0; y < dstH; y++) {
+    const sy0 = cropY0 + Math.floor(y * syStep);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, cropY0 + Math.floor((y + 1) * syStep)));
+    for (let x = 0; x < dstW; x++) {
+      const sx0 = cropX0 + Math.floor(x * sxStep);
+      const sx1 = Math.min(srcW, Math.max(sx0 + 1, cropX0 + Math.floor((x + 1) * sxStep)));
+      let sr = 0, sg = 0, sb = 0, cnt = 0;
+      let badOverlay = 0;
+      // Sample up to a 3x3 grid inside each destination cell for fast, clean area averaging
+      const yInc = Math.max(1, Math.floor((sy1 - sy0) / 3));
+      const xInc = Math.max(1, Math.floor((sx1 - sx0) / 3));
+      for (let sy = sy0; sy < sy1; sy += yInc) {
+        for (let sx = sx0; sx < sx1; sx += xInc) {
+          const off = (sy * srcW + sx) * 4;
+          const r = src[off];
+          const g = src[off + 1];
+          const b = src[off + 2];
+          sr += r;
+          sg += g;
+          sb += b;
+          cnt++;
+          if (maskOverlays) {
+            const isRed = r >= 135 && r - Math.max(g, b) >= 52;
+            const isYellow = r >= 180 && g >= 165 && b <= 108 && r - b >= 75;
+            const isBlueSign = b >= 145 && b - r >= 58 && g < 185;
+            const isDarkInk = r < 52 && g < 52 && b < 52;
+            if (isRed || isYellow || isBlueSign || isDarkInk) badOverlay++;
+          }
+        }
+      }
+      const idx = y * dstW + x;
+      const ar = sr / Math.max(1, cnt);
+      const ag = sg / Math.max(1, cnt);
+      const ab = sb / Math.max(1, cnt);
+      const lVal = 0.299 * ar + 0.587 * ag + 0.114 * ab;
+      lum[idx] = lVal;
+      if (lVal >= 250) whiteFlag[idx] = 1;
+      if (maskOverlays && badOverlay > 0) mask[idx] = 0;
+    }
+  }
+
+  // Mask out large solid-white title blocks (> 85% pure white in an adaptive cell)
+  if (maskOverlays) {
+    const cell = Math.max(4, Math.min(8, Math.round(dstW / 20)));
+    for (let cy = 0; cy < dstH; cy += cell) {
+      const yEnd = Math.min(dstH, cy + cell);
+      for (let cx = 0; cx < dstW; cx += cell) {
+        const xEnd = Math.min(dstW, cx + cell);
+        let whites = 0, tot = 0;
+        for (let y = cy; y < yEnd; y++) {
+          for (let x = cx; x < xEnd; x++) {
+            tot++;
+            if (whiteFlag[y * dstW + x]) whites++;
+          }
+        }
+        if (tot > 0 && whites / tot >= 0.85) {
+          for (let y = cy; y < yEnd; y++) {
+            for (let x = cx; x < xEnd; x++) mask[y * dstW + x] = 0;
+          }
+        }
+      }
+    }
+    // Dilate invalid mask by 2 px so sign borders & title-block frames never create false edges
+    const dilated = new Uint8Array(mask);
+    for (let y = 0; y < dstH; y++) {
+      for (let x = 0; x < dstW; x++) {
+        if (mask[y * dstW + x]) continue;
+        for (let dy = -2; dy <= 2; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= dstH) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = x + dx;
+            if (nx >= 0 && nx < dstW) dilated[ny * dstW + nx] = 0;
+          }
+        }
+      }
+    }
+    mask.set(dilated);
+  }
+
+  // Polarity-invariant double-angle oriented edge channels:
+  // ox = m * cos(2*theta), oy = m * sin(2*theta) where theta is gradient angle.
+  // Invariant to light/dark color palette inversions between DK Skærmkort and OpenStreetMap,
+  // while strongly distinguishing road orientations (0° vs 90° vs ±45°) so unrelated towns never correlate!
+  const rawOx = new Float32Array(n);
+  const rawOy = new Float32Array(n);
+  for (let y = 1; y < dstH - 1; y++) {
+    for (let x = 1; x < dstW - 1; x++) {
+      const i = y * dstW + x;
+      if (!mask[i]) continue;
+      const gx =
+        -lum[i - dstW - 1] +
+        lum[i - dstW + 1] -
+        2 * lum[i - 1] +
+        2 * lum[i + 1] -
+        lum[i + dstW - 1] +
+        lum[i + dstW + 1];
+      const gy =
+        -lum[i - dstW - 1] -
+        2 * lum[i - dstW] -
+        lum[i - dstW + 1] +
+        lum[i + dstW - 1] +
+        2 * lum[i + dstW] +
+        lum[i + dstW + 1];
+      const g2 = gx * gx + gy * gy;
+      if (g2 < 16) continue;
+      const mag = Math.sqrt(g2);
+      // Softly compress text/label spikes so road network & water geometry dominate
+      const m = Math.min(80, mag * 0.25);
+      rawOx[i] = (m * (gx * gx - gy * gy)) / g2;
+      rawOy[i] = (m * (2 * gx * gy)) / g2;
+    }
+  }
+
+  // Light 3x3 smoothing so ~1-2 px rendering differences between map styles still correlate strongly
+  const ox = new Float32Array(n);
+  const oy = new Float32Array(n);
+  for (let y = 1; y < dstH - 1; y++) {
+    for (let x = 1; x < dstW - 1; x++) {
+      const i = y * dstW + x;
+      if (!mask[i]) continue;
+      ox[i] =
+        (rawOx[i - dstW - 1] +
+          rawOx[i - dstW] +
+          rawOx[i - dstW + 1] +
+          rawOx[i - 1] +
+          rawOx[i] * 2 +
+          rawOx[i + 1] +
+          rawOx[i + dstW - 1] +
+          rawOx[i + dstW] +
+          rawOx[i + dstW + 1]) /
+        10;
+      oy[i] =
+        (rawOy[i - dstW - 1] +
+          rawOy[i - dstW] +
+          rawOy[i - dstW + 1] +
+          rawOy[i - 1] +
+          rawOy[i] * 2 +
+          rawOy[i + 1] +
+          rawOy[i + dstW - 1] +
+          rawOy[i + dstW] +
+          rawOy[i + dstW + 1]) /
+        10;
+    }
+  }
+
+  // Zero outer 2-px border
+  for (let y = 0; y < dstH; y++) {
+    for (let x = 0; x < dstW; x++) {
+      if (x < 2 || x >= dstW - 2 || y < 2 || y >= dstH - 2) {
+        mask[y * dstW + x] = 0;
+        ox[y * dstW + x] = 0;
+        oy[y * dstW + x] = 0;
+      }
+    }
+  }
+
+  return { w: dstW, h: dstH, ox, oy, mask };
+}
+
+function sampleTemplatePoints(grid, sampleStride = 2) {
+  const xs = [];
+  const ys = [];
+  const vxs = [];
+  const vys = [];
+  let minX = grid.w;
+  let maxX = 0;
+  let minY = grid.h;
+  let maxY = 0;
+  for (let y = 2; y < grid.h - 2; y += sampleStride) {
+    for (let x = 2; x < grid.w - 2; x += sampleStride) {
+      const i = y * grid.w + x;
+      if (!grid.mask[i]) continue;
+      xs.push(x);
+      ys.push(y);
+      vxs.push(grid.ox[i]);
+      vys.push(grid.oy[i]);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  const count = xs.length;
+  if (count < 40) return null;
+  let normT2 = 0;
+  for (let k = 0; k < count; k++) {
+    normT2 += vxs[k] * vxs[k] + vys[k] * vys[k];
+  }
+  if (normT2 < 1e-2) return null;
+  return {
+    xs: Int16Array.from(xs),
+    ys: Int16Array.from(ys),
+    vxs: Float32Array.from(vxs),
+    vys: Float32Array.from(vys),
+    invNormT: 1 / Math.sqrt(normT2),
+    count,
+    minX,
+    maxX,
+    minY,
+    maxY,
+  };
+}
+
+function evalOrientedCorrAt(baseGrid, tpl, ox, oy) {
+  const bw = baseGrid.w;
+  const bOx = baseGrid.ox;
+  const bOy = baseGrid.oy;
+  const { xs, ys, vxs, vys, invNormT, count } = tpl;
+  let dot = 0;
+  let normB2 = 0;
+  for (let k = 0; k < count; k++) {
+    const idx = (oy + ys[k]) * bw + (ox + xs[k]);
+    const bx = bOx[idx];
+    const by = bOy[idx];
+    dot += vxs[k] * bx + vys[k] * by;
+    normB2 += bx * bx + by * by;
+  }
+  if (normB2 < 1e-2) return -1;
+  return (dot * invNormT) / Math.sqrt(normB2);
+}
+
+/**
+ * Align a north-up plan ImageData onto a reference basemap ImageData covering `basemapMercBounds`
+ * ({ minX, maxX, minY, maxY } in EPSG:3857 Web Mercator meters, where minY is South and maxY is North).
+ * Uses polarity-invariant double-angle oriented edge correlation (zero AI).
+ * Returns `{ transform, score, psr, matchedBox }` or `null` if no confident match is found.
+ */
+export function matchPlanImageToBasemap(
+  planImgData,
+  basemapImgData,
+  basemapMercBounds,
+  {
+    minFracW = 0.2,
+    maxFracW = 0.92,
+    numScales = 15,
+    minScore = 0.34,
+    minPsr = 5.5,
+    coarseBaseW = 190,
+    fineBaseW = 360,
+  } = {}
+) {
+  if (!planImgData?.width || !planImgData?.height || !basemapImgData?.width || !basemapImgData?.height || !basemapMercBounds) {
+    return null;
+  }
+  const fullAspect = planImgData.width / planImgData.height;
+  const crop = detectPlanMapCrop(planImgData);
+  const cropWFrac = Math.max(0.15, crop.x1 - crop.x0);
+  const cropHFrac = Math.max(0.15, crop.y1 - crop.y0);
+  const cropAspect = (planImgData.width * cropWFrac) / (planImgData.height * cropHFrac);
+
+  const baseAspect = basemapImgData.width / basemapImgData.height;
+  const cw = Math.max(80, Math.round(coarseBaseW));
+  const ch = Math.max(80, Math.round(cw / baseAspect));
+  const baseCoarse = buildEdgeStructureGrid(basemapImgData, cw, ch, { maskOverlays: false });
+  if (!baseCoarse) return null;
+
+  const logMin = Math.log(Math.max(0.12, minFracW));
+  const logMax = Math.log(Math.min(0.96, maxFracW));
+  const coarsePeaks = [];
+  let scoreSum = 0;
+  let scoreSqSum = 0;
+  let scoreCount = 0;
+
+  for (let si = 0; si < numScales; si++) {
+    const fracW = Math.exp(logMin + ((logMax - logMin) * si) / Math.max(1, numScales - 1));
+    const tw = Math.round(cw * fracW);
+    const th = Math.round(tw / cropAspect);
+    if (tw < 24 || th < 16 || tw >= cw + 12 || th >= ch + 12) continue;
+    const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop });
+    if (!tplGrid) continue;
+    const tpl = sampleTemplatePoints(tplGrid, 2);
+    if (!tpl) continue;
+
+    // Allow masked areas inside crop to overhang outside basemap while keeping all valid map pixels inside
+    const oxStart = -tpl.minX;
+    const oxEnd = cw - 1 - tpl.maxX;
+    const oyStart = -tpl.minY;
+    const oyEnd = ch - 1 - tpl.maxY;
+    if (oxEnd < oxStart || oyEnd < oyStart) continue;
+
+    let bestForScale = null;
+    for (let oy = oyStart; oy <= oyEnd; oy += 2) {
+      for (let ox = oxStart; ox <= oxEnd; ox += 2) {
+        const sc = evalOrientedCorrAt(baseCoarse, tpl, ox, oy);
+        if (sc > -0.9) {
+          scoreSum += sc;
+          scoreSqSum += sc * sc;
+          scoreCount++;
+        }
+        if (!bestForScale || sc > bestForScale.score) {
+          bestForScale = { score: sc, fracW, ox, oy, tw, th };
+        }
+      }
+    }
+    if (bestForScale) coarsePeaks.push(bestForScale);
+  }
+
+  if (!coarsePeaks.length || scoreCount < 20) return null;
+  const meanScore = scoreSum / scoreCount;
+  const stdScore = Math.sqrt(Math.max(1e-6, scoreSqSum / scoreCount - meanScore * meanScore));
+
+  coarsePeaks.sort((a, b) => b.score - a.score);
+  const topSeeds = coarsePeaks.slice(0, 3);
+
+  // Stage 2: Fine refinement around top 3 coarse peaks
+  const fw = Math.max(cw, Math.round(fineBaseW));
+  const fh = Math.max(ch, Math.round(fw / baseAspect));
+  const baseFine = buildEdgeStructureGrid(basemapImgData, fw, fh, { maskOverlays: false });
+  if (!baseFine) return null;
+
+  const scaleRatio = fw / cw;
+  let best = null;
+  const fineMults = [0.92, 0.95, 0.98, 1.0, 1.02, 1.05, 1.08];
+
+  for (const seed of topSeeds) {
+    const cxFine = (seed.ox + seed.tw / 2) * scaleRatio;
+    const cyFine = (seed.oy + seed.th / 2) * scaleRatio;
+    for (const mult of fineMults) {
+      const fracW = seed.fracW * mult;
+      if (fracW < 0.1 || fracW > 1.05) continue;
+      const tw = Math.round(fw * fracW);
+      const th = Math.round(tw / cropAspect);
+      if (tw < 28 || th < 20) continue;
+      const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop });
+      if (!tplGrid) continue;
+      const tpl = sampleTemplatePoints(tplGrid, 2);
+      if (!tpl) continue;
+
+      const oxCenter = Math.round(cxFine - tw / 2);
+      const oyCenter = Math.round(cyFine - th / 2);
+      const oxMin = Math.max(-tpl.minX, oxCenter - 10);
+      const oxMax = Math.min(fw - 1 - tpl.maxX, oxCenter + 10);
+      const oyMin = Math.max(-tpl.minY, oyCenter - 10);
+      const oyMax = Math.min(fh - 1 - tpl.maxY, oyCenter + 10);
+      if (oxMax < oxMin || oyMax < oyMin) continue;
+
+      for (let oy = oyMin; oy <= oyMax; oy++) {
+        for (let ox = oxMin; ox <= oxMax; ox++) {
+          const sc = evalOrientedCorrAt(baseFine, tpl, ox, oy);
+          if (!best || sc > best.score) {
+            best = { score: sc, ox, oy, tw, th, fracW };
+          }
+        }
+      }
+    }
+  }
+
+  if (!best) return null;
+  const psr = (best.score - meanScore) / Math.max(stdScore, 1e-4);
+  if (best.score < minScore || psr < minPsr) return null;
+
+  const spanX = basemapMercBounds.maxX - basemapMercBounds.minX;
+  const spanY = basemapMercBounds.maxY - basemapMercBounds.minY;
+  const cropXTL = basemapMercBounds.minX + (best.ox / fw) * spanX;
+  const cropYTL = basemapMercBounds.maxY - (best.oy / fh) * spanY;
+  const cropXBR = basemapMercBounds.minX + ((best.ox + best.tw) / fw) * spanX;
+  const cropYBR = basemapMercBounds.maxY - ((best.oy + best.th) / fh) * spanY;
+
+  const gCropTL = mercatorToLatLon(cropXTL, cropYTL);
+  const gCropBR = mercatorToLatLon(cropXBR, cropYBR);
+  const tf = computeHelmertTransform(
+    { x: crop.x0, y: crop.y0 },
+    { x: crop.x1, y: crop.y1 },
+    gCropTL,
+    gCropBR,
+    { aspect: fullAspect }
+  );
+  if (!tf) return null;
+
+  return {
+    transform: tf,
+    score: Number(best.score.toFixed(3)),
+    psr: Number(psr.toFixed(2)),
+    crop,
+    matchedBox: { x: best.ox / fw, y: best.oy / fh, w: best.tw / fw, h: best.th / fh },
+  };
+}
