@@ -869,6 +869,28 @@ await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gul
     { minMercW: 20000, maxMercW: 30000 }
   );
   assert.equal(blockedScale, null, 'Skal afvise billedmatch uden for den fysiske målestok');
+
+  // Detour-only roads ("omkørselsmulighed via. Holmegårdsvej og Kløvermarksvej") must NOT become closed junctions
+  const detParsed = parseDanishClosureText(
+    'Afspærringsplan Etape 2 Blåsigvej Øst, Hjørring\nDer er ligeledes omkørselsmulighed via. Holmegårdsvej og Kløvermarksvej.',
+    'Blåsigvej omkørsel 1.0.pdf'
+  );
+  assert.equal(detParsed.primaryStreet, 'Blåsigvej');
+  assert.equal(detParsed.junctions.length, 0, 'Omkørselsveje må ikke registreres som spærrede vejkryds');
+  assert.ok(detParsed.detourStreets.includes('Holmegårdsvej') && detParsed.detourStreets.includes('Kløvermarksvej'));
+
+  // O45 sub-clusters within 14 m merge cleanly and yield an o45-barriers segment between the two O45 barriers
+  const tfO45 = computeHelmertTransform({ x: 0, y: 0 }, { x: 1, y: 1 }, { lat: 57.466, lon: 9.985 }, { lat: 57.461, lon: 9.993 }, { aspect: 0.707 });
+  const o45Proj = projectClosureThroughTransform(tfO45, {
+    o45Candidates: [
+      { nx: 0.575, ny: 0.316 },
+      { nx: 0.555, ny: 0.316 },
+      { nx: 0.560, ny: 0.494 },
+    ],
+  });
+  assert.equal(o45Proj?.source, 'o45-barriers');
+  assert.equal(o45Proj?.o45Points?.length, 2, 'Tætte O45-subklynger (<= 14 m) skal sammenlægges til én bom');
+  assert.equal(o45Proj?.segments?.[0]?.length, 2, 'Skal returnere præcist start/slut-par mellem de 2 O45-bomme');
 });
 
 console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);

@@ -473,17 +473,38 @@ export function projectClosureThroughTransform(
     source = 'hsv-red-line';
   }
 
-  // Also project O45 barrier clusters inside the map frame
-  const geoO45 = [];
+  // Also project O45 barrier clusters inside the map frame and merge sub-clusters within 25 m into single O45 barriers
+  const rawGeoO45 = [];
   for (const c of o45Candidates || []) {
     if (!inMapFrame(c.nx, c.ny)) continue;
     const g = planToLatLon(tf, c.nx, c.ny);
     if (!g) continue;
     if (anchorCenter && haversineMeters(g, anchorCenter) > maxDistFromAnchorM) continue;
-    geoO45.push(g);
+    rawGeoO45.push({ lat: g.lat, lon: g.lon, nx: c.nx, ny: c.ny });
+  }
+  const geoO45 = [];
+  const usedO45 = new Array(rawGeoO45.length).fill(false);
+  for (let i = 0; i < rawGeoO45.length; i++) {
+    if (usedO45[i]) continue;
+    usedO45[i] = true;
+    const grp = [rawGeoO45[i]];
+    for (let j = i + 1; j < rawGeoO45.length; j++) {
+      if (usedO45[j]) continue;
+      if (haversineMeters(rawGeoO45[i], rawGeoO45[j]) <= 14) {
+        usedO45[j] = true;
+        grp.push(rawGeoO45[j]);
+      }
+    }
+    geoO45.push({
+      lat: Number((grp.reduce((s, p) => s + p.lat, 0) / grp.length).toFixed(6)),
+      lon: Number((grp.reduce((s, p) => s + p.lon, 0) / grp.length).toFixed(6)),
+      nx: grp.reduce((s, p) => s + p.nx, 0) / grp.length,
+      ny: grp.reduce((s, p) => s + p.ny, 0) / grp.length,
+      weight: grp.length,
+    });
   }
 
-  // When only tiny HSV-red fragments (< 4.5% of page, e.g. a red A39 warning triangle icon or copyright strip)
+  // When only tiny HSV-red fragments (< 4.5% of page, e.g. a red A39 warning triangle icon or parking signs)
   // were detected alongside genuine red/white O45 barrier(s), prefer the O45 barrier(s)!
   const hasReliableO45 =
     geoO45.length >= 2 ||
@@ -508,29 +529,34 @@ export function projectClosureThroughTransform(
     return {
       center: { lat: Number(primary.mid.lat.toFixed(6)), lon: Number(primary.mid.lon.toFixed(6)) },
       segments: kept.map((s) => s.coords),
+      o45Points: geoO45,
       source,
     };
   }
 
   if (geoO45.length >= 2) {
-    // Find compact cluster of O45 barriers (avoid single stray corner detections)
+    // Prefer a pair of O45 barriers that are reasonably close (18..1500 m) and weighted by merged stripe count
     let bestPair = null;
-    let bestSpan = 0;
+    let bestScore = -1;
     for (let i = 0; i < geoO45.length; i++) {
       for (let j = i + 1; j < geoO45.length; j++) {
         const d = haversineMeters(geoO45[i], geoO45[j]);
-        if (d >= 18 && d <= 2000 && d > bestSpan) {
-          bestSpan = d;
-          bestPair = [geoO45[i], geoO45[j]];
+        if (d >= 18 && d <= 2000) {
+          const sc = (geoO45[i].weight + geoO45[j].weight) * 500 + Math.min(d, 600);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestPair = [geoO45[i], geoO45[j]];
+          }
         }
       }
     }
     if (bestPair) {
-      const avgLat = geoO45.reduce((acc, p) => acc + p.lat, 0) / geoO45.length;
-      const avgLon = geoO45.reduce((acc, p) => acc + p.lon, 0) / geoO45.length;
+      const midLat = (bestPair[0].lat + bestPair[1].lat) / 2;
+      const midLon = (bestPair[0].lon + bestPair[1].lon) / 2;
       return {
-        center: { lat: Number(avgLat.toFixed(6)), lon: Number(avgLon.toFixed(6)) },
+        center: { lat: Number(midLat.toFixed(6)), lon: Number(midLon.toFixed(6)) },
         segments: [bestPair.map((p) => [p.lat, p.lon])],
+        o45Points: geoO45,
         source: 'o45-barriers',
       };
     }

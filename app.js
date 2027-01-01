@@ -10,7 +10,7 @@ import {
   searchDanishAutocomplete,
   findAnchorPairsFromPdfLabels,
   snapCoordToNamedRoadOsm,
-} from './dk-parser.js?v=20270101e';
+} from './dk-parser.js?v=20270101f';
 import {
   extractPdfTextWithLayout,
   extractGeoPdfFromBytes,
@@ -29,7 +29,7 @@ import {
   createRotatedPlanLeafletLayer,
   estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
-} from './geo-overlay.js?v=20270101e';
+} from './geo-overlay.js?v=20270101f';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -1241,7 +1241,51 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
   );
 
   const projectedSegs = [];
-  if (proj?.center) {
+  // Special case: 2+ O45 barriers detected on a verified overlay -> route directly between the two O45 barriers along the road!
+  if (proj?.source === 'o45-barriers' && Array.isArray(proj.o45Points) && proj.o45Points.length >= 2) {
+    let o45Pair = proj.segments?.[0]?.length >= 2 ? proj.segments[0] : [
+      [proj.o45Points[0].lat, proj.o45Points[0].lon],
+      [proj.o45Points[1].lat, proj.o45Points[1].lon],
+    ];
+    // When 3+ O45 candidates exist and a primary road is known (e.g. Blåsigvej), prefer the pair actually sitting ON that road
+    if (preferredRoad && proj.o45Points.length >= 2 && $('chk-snap-road')?.checked) {
+      const onRoad = [];
+      for (const pt of proj.o45Points.slice(0, 6)) {
+        try {
+          const sn = await snapCoordToNamedRoadOsm(pt, [preferredRoad], 120, { maxSnapM: 75 });
+          if (sn && sn.distFromCoordM <= 75) {
+            onRoad.push({ lat: sn.lat, lon: sn.lon, dist: sn.distFromCoordM, weight: pt.weight || 1 });
+          }
+        } catch {}
+      }
+      if (onRoad.length >= 2) {
+        // Pick the two road-snapped O45 barriers spanning the work zone (18..1500 m apart)
+        let bestPairPts = null;
+        let bestSpan = 0;
+        for (let i = 0; i < onRoad.length; i++) {
+          for (let j = i + 1; j < onRoad.length; j++) {
+            const dLat = (onRoad[j].lat - onRoad[i].lat) * 111320;
+            const dLon = (onRoad[j].lon - onRoad[i].lon) * 111320 * Math.cos((onRoad[i].lat * Math.PI) / 180);
+            const d = Math.hypot(dLat, dLon);
+            if (d >= 18 && d <= 1500 && d > bestSpan) {
+              bestSpan = d;
+              bestPairPts = [
+                [onRoad[i].lat, onRoad[i].lon],
+                [onRoad[j].lat, onRoad[j].lon],
+              ];
+            }
+          }
+        }
+        if (bestPairPts) o45Pair = bestPairPts;
+      }
+    }
+    const routed = $('chk-snap-road')?.checked
+      ? await snapPointsToRoadOsrm(o45Pair, preferredRoad)
+      : o45Pair;
+    if (routed?.length >= 2) {
+      projectedSegs.push(routed);
+    }
+  } else if (proj?.center) {
     const isGeoPdf = tf.kind === 'affine';
     const maxSnapDistM = isGeoPdf ? 90 : tf.scaleMPerUnit > 4000 ? 480 : 260;
     const roadCands = [preferredRoad, ...(state.lastParsed?.streetCandidates || [])].filter(Boolean);
