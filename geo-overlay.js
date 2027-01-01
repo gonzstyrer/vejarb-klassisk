@@ -504,8 +504,9 @@ export function projectClosureThroughTransform(
     });
   }
 
-  // When only tiny HSV-red fragments (< 4.5% of page, e.g. a red A39 warning triangle icon or parking signs)
-  // were detected alongside genuine red/white O45 barrier(s), prefer the O45 barrier(s)!
+  // When only short HSV-red fragments (< 8.5% of page when 2+ O45 barriers exist, or < 4.5% with 1 O45 + yellow signs —
+  // e.g. round red parking-prohibited signs, A39 warning triangles, or copyright strips) were detected alongside genuine
+  // red/white O45 barrier(s), prefer the O45 barrier(s)!
   const hasReliableO45 =
     geoO45.length >= 2 ||
     (geoO45.length === 1 &&
@@ -514,8 +515,9 @@ export function projectClosureThroughTransform(
       (o45Candidates || []).some(
         (x) => inMapFrame(x.nx, x.ny) && x.nx >= 0.18 && x.nx <= 0.8 && x.ny >= 0.18 && x.ny <= 0.8
       ));
+  const hsvMaxSignLen = geoO45.length >= 2 ? 0.085 : 0.045;
   const hsvTooTinyVsO45 =
-    source === 'hsv-red-line' && hasReliableO45 && projected.length > 0 && projected[0].planLen < 0.045;
+    source === 'hsv-red-line' && hasReliableO45 && projected.length > 0 && projected[0].planLen < hsvMaxSignLen;
 
   if (projected.length && !hsvTooTinyVsO45) {
     // Keep top closure segments that belong to the same work zone (within 600 m of the strongest segment)

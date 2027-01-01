@@ -29,7 +29,7 @@ import {
   createRotatedPlanLeafletLayer,
   estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
-} from './geo-overlay.js?v=20270101f';
+} from './geo-overlay.js?v=20270101h';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -1282,17 +1282,20 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
       [proj.o45Points[0].lat, proj.o45Points[0].lon],
       [proj.o45Points[1].lat, proj.o45Points[1].lon],
     ];
-    // When 3+ O45 candidates exist and a primary road is known (e.g. Blåsigvej), prefer the pair actually sitting ON that road
+    // When 2+ O45 candidates exist and a primary road is known (e.g. Blåsigvej), prefer the pair actually sitting ON that road
     if (preferredRoad && proj.o45Points.length >= 2 && $('chk-snap-road')?.checked) {
-      const onRoad = [];
+      const snappedAll = [];
       for (const pt of proj.o45Points.slice(0, 6)) {
         try {
           const sn = await snapCoordToNamedRoadOsm(pt, [preferredRoad], 120, { maxSnapM: 75 });
           if (sn && sn.distFromCoordM <= 75) {
-            onRoad.push({ lat: sn.lat, lon: sn.lon, dist: sn.distFromCoordM, weight: pt.weight || 1 });
+            snappedAll.push({ lat: sn.lat, lon: sn.lon, dist: sn.distFromCoordM, weight: pt.weight || 1 });
           }
         } catch {}
       }
+      // Prefer barriers within 42 m of the primary road so stray detections on parallel streets (~70 m away) are excluded
+      const strictOnRoad = snappedAll.filter((p) => p.dist <= 42);
+      const onRoad = strictOnRoad.length >= 2 ? strictOnRoad : snappedAll;
       if (onRoad.length >= 2) {
         // Pick the two road-snapped O45 barriers spanning the work zone (18..1500 m apart)
         let bestPairPts = null;
@@ -2165,6 +2168,7 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
     }
 
     // Step E2: Prioritized, strictly verified automatic overlay (GeoPDF > multi-scale/multi-rot image match > intersection/label RANSAC + extra OCR)
+    let overlayAppliedClosure = false;
     if (active && (geoTf || resolved.center)) {
       if (geoTf && !resolved.center && geoAnchor) {
         resolved.center = geoAnchor;
@@ -2193,7 +2197,7 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
             state.closureSegments.length === 0 ||
             (!hasExactTextClosure && ov.confidence === 'high') ||
             (isImplicitCross && ov.confidence === 'high');
-          await activatePlanOverlay(ov.transform, ov.label, {
+          overlayAppliedClosure = await activatePlanOverlay(ov.transform, ov.label, {
             autoProjectCv: shouldAutoProject,
             requireSnap: isImplicitCross && state.closureSegments.length > 0,
           });
@@ -2205,7 +2209,7 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
 
     const lenNote =
       state.closurePts.length >= 2
-        ? ` — spærring tegnet (${Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]))} m).`
+        ? ` — ${overlayAppliedClosure ? 'overlay + spærring placeret automatisk' : 'spærring tegnet'} (${Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]))} m).`
         : resolved.center
           ? ' — kort centreret. Brug evt. "🎯 2-punkts overlay" eller klik på kortet for den præcise strækning.'
           : ' — brug søgefeltet eller "🎯 2-punkts overlay" for at placere planen.';
