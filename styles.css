@@ -713,6 +713,57 @@ select {
   margin-left: 6px;
 }
 
+/* vejarb2-style closure handles & segment delete popup */
+.closure-handle-wrap {
+  background: transparent;
+  border: none;
+}
+
+.closure-handle {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #dc2626;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.5);
+  cursor: grab;
+}
+
+.closure-handle:active {
+  cursor: grabbing;
+}
+
+.seg-popup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 155px;
+}
+
+.seg-popup-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.btn-delete-seg {
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 0.79rem;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.btn-delete-seg:hover {
+  background: #fee2e2;
+  border-color: #f87171;
+}
+
 .overlay-btn-row {
   display: flex;
   flex-wrap: wrap;

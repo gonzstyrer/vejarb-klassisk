@@ -123,6 +123,8 @@ function setStatus(msg, isError = false) {
 
 // --- Leaflet Map & Basemaps (OpenStreetMap + Dataforsyningen Skærmkort / Ortofoto + Esri Satellite) ---
 const map = L.map('map', { zoomControl: true }).setView([state.lat, state.lon], 9);
+const closurePane = map.createPane('closurePane');
+closurePane.style.zIndex = '460';
 
 let currentBaseLayer = null;
 
@@ -510,26 +512,92 @@ function redrawUserLines() {
     const linePts = seg.snappedPts.length >= 2 ? seg.snappedPts : seg.rawPts;
     if (linePts.length >= 2) {
       completedCount++;
-      totalM += polyLengthM(linePts, linePts[0][0]);
-      // White casing + red dashed stripe (Danish road closure look)
-      L.polyline(linePts, { color: '#ffffff', weight: 9, opacity: 0.92 }).addTo(closureLayerGroup);
-      L.polyline(linePts, { color: '#dc2626', weight: 5, dashArray: '10, 8', opacity: 0.98 }).addTo(closureLayerGroup);
+      const segLenM = Math.round(polyLengthM(linePts, linePts[0][0]));
+      totalM += segLenM;
+      // Exact vejarb2 Danish O45 road-closure look: dark red halo + crisp white core + square red dashes on top pane
+      L.polyline(linePts, {
+        pane: 'closurePane',
+        color: '#7f1d1d',
+        weight: 10,
+        opacity: 0.9,
+        interactive: false,
+      }).addTo(closureLayerGroup);
+      L.polyline(linePts, {
+        pane: 'closurePane',
+        color: '#ffffff',
+        weight: 6.5,
+        opacity: 1,
+        interactive: false,
+      }).addTo(closureLayerGroup);
+      L.polyline(linePts, {
+        pane: 'closurePane',
+        color: '#dc2626',
+        weight: 6.5,
+        dashArray: '10 8',
+        lineCap: 'butt',
+        opacity: 1,
+        interactive: false,
+      }).addTo(closureLayerGroup);
+      const hitLine = L.polyline(linePts, {
+        pane: 'closurePane',
+        color: '#dc2626',
+        weight: 16,
+        opacity: 0,
+        interactive: true,
+      })
+        .addTo(closureLayerGroup)
+        .bindTooltip('Klik for at slette dette spærrede stykke', { sticky: true, direction: 'top', offset: [0, -10] });
+      hitLine.on('click', (e) => {
+        if (state.drawMode === 'closure' || state.drawMode === 'detour') return;
+        L.DomEvent.stopPropagation(e);
+        const wrap = document.createElement('div');
+        wrap.className = 'seg-popup';
+        const title = document.createElement('div');
+        title.className = 'seg-popup-title';
+        title.textContent = segLenM ? `Spærret strækning (${segLenM} m)` : 'Spærret strækning';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-delete-seg';
+        delBtn.textContent = '🗑️ Slet dette stykke';
+        delBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          state.closureSegments.splice(segIdx, 1);
+          state.activeClosureSegIdx = Math.max(0, state.closureSegments.length - 1);
+          map.closePopup();
+          redrawUserLines();
+          setStatus(
+            state.closureSegments.length
+              ? `Spærret strækning slettet (${state.closureSegments.length} tilbage).`
+              : 'Spærret strækning slettet.'
+          );
+        });
+        wrap.appendChild(title);
+        wrap.appendChild(delBtn);
+        L.popup({ closeButton: true, offset: [0, -6] })
+          .setLatLng(e.latlng)
+          .setContent(wrap)
+          .openOn(map);
+      });
     }
 
-    // Draggable handles on every raw anchor point (drag to adjust + auto-snap to road, right-click to delete)
+    // Draggable handles matching vejarb2 (red dot with crisp white border; drag to move, right-click to delete)
     seg.rawPts.forEach((pt, ptIdx) => {
-      const isActiveSeg = segIdx === state.activeClosureSegIdx;
       const icon = L.divIcon({
-        className: `closure-handle-icon${isActiveSeg ? ' is-active-seg' : ''}`,
-        iconSize: [16, 16],
-        iconAnchor: [8, 8],
+        className: 'closure-handle-wrap',
+        html: '<span class="closure-handle"></span>',
+        iconSize: [14, 14],
+        iconAnchor: [7, 7],
       });
       const handle = L.marker(pt, {
         draggable: true,
         icon,
         zIndexOffset: 600,
-        title: 'Træk for at flytte punkt (højreklik for at slette)',
-      }).addTo(closureLayerGroup);
+      })
+        .addTo(closureLayerGroup)
+        .bindTooltip(
+          ptIdx === 0 ? 'Spærring start (træk for at flytte · højreklik for at slette)' : 'Spærring slut (træk for at flytte · højreklik for at slette)',
+          { direction: 'top', offset: [0, -8] }
+        );
 
       handle.on('dragend', async () => {
         const ll = handle.getLatLng();
