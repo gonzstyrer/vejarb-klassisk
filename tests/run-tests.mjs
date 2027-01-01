@@ -644,6 +644,7 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     'btn-analyze-classic',
     'btn-force-ocr',
     'btn-auto-overlay',
+    'btn-stop-overlay',
     'btn-auto-overlay-split',
     'btn-start-calibrate',
     'btn-new-closure-seg',
@@ -891,6 +892,16 @@ await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gul
   assert.equal(o45Proj?.source, 'o45-barriers');
   assert.equal(o45Proj?.o45Points?.length, 2, 'Tætte O45-subklynger (<= 14 m) skal sammenlægges til én bom');
   assert.equal(o45Proj?.segments?.[0]?.length, 2, 'Skal returnere præcist start/slut-par mellem de 2 O45-bomme');
+
+  // O45 calloutTip overrides icon center so leader-line tips anchor directly on the road
+  const calloutProj = projectClosureThroughTransform(tfO45, {
+    o45Candidates: [
+      { nx: 0.50, ny: 0.72, calloutTip: { nx: 0.50, ny: 0.84, lenPx: 60 } },
+      { nx: 0.65, ny: 0.72, calloutTip: { nx: 0.65, ny: 0.84, lenPx: 60 } },
+    ],
+  });
+  assert.equal(calloutProj?.source, 'o45-barriers');
+  assert.ok(calloutProj?.o45Points?.every((p) => Math.abs(p.ny - 0.84) < 1e-4), 'Skal projicere calloutTip-spidsen i stedet for O45-ikonets centrum');
 });
 
 console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);

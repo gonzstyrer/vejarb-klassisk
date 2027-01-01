@@ -473,14 +473,17 @@ export function projectClosureThroughTransform(
     source = 'hsv-red-line';
   }
 
-  // Also project O45 barrier clusters inside the map frame and merge sub-clusters within 25 m into single O45 barriers
+  // Also project O45 barrier clusters inside the map frame and merge sub-clusters within 14 m into single O45 barriers.
+  // When an O45 icon has a traced black callout leader-line pointing to the road (`c.calloutTip`), project the tip instead of the icon center!
   const rawGeoO45 = [];
   for (const c of o45Candidates || []) {
     if (!inMapFrame(c.nx, c.ny)) continue;
-    const g = planToLatLon(tf, c.nx, c.ny);
+    const tx = c.calloutTip && Number.isFinite(c.calloutTip.nx) ? c.calloutTip.nx : c.nx;
+    const ty = c.calloutTip && Number.isFinite(c.calloutTip.ny) ? c.calloutTip.ny : c.ny;
+    const g = planToLatLon(tf, tx, ty);
     if (!g) continue;
     if (anchorCenter && haversineMeters(g, anchorCenter) > maxDistFromAnchorM) continue;
-    rawGeoO45.push({ lat: g.lat, lon: g.lon, nx: c.nx, ny: c.ny });
+    rawGeoO45.push({ lat: g.lat, lon: g.lon, nx: tx, ny: ty, hasCallout: Boolean(c.calloutTip) });
   }
   const geoO45 = [];
   const usedO45 = new Array(rawGeoO45.length).fill(false);
@@ -867,36 +870,68 @@ export function estimatePlanMercatorWidth(mapScale, pageWidthPt, lat = 56.8) {
   return groundWidthM / cosLat;
 }
 
+function rotatedCropDims(srcW, srcH, crop, rotDeg) {
+  const cW = crop ? Math.max(0.05, crop.x1 - crop.x0) : 1;
+  const cH = crop ? Math.max(0.05, crop.y1 - crop.y0) : 1;
+  const wC = srcW * cW;
+  const hC = srcH * cH;
+  const rot = ((Number(rotDeg) % 360) + 360) % 360;
+  const rad = (rot * Math.PI) / 180;
+  const cosR = Math.cos(rad);
+  const sinR = Math.sin(rad);
+  const rotW = wC * Math.abs(cosR) + hC * Math.abs(sinR);
+  const rotH = wC * Math.abs(sinR) + hC * Math.abs(cosR);
+  return { wC, hC, rotW, rotH, rotAspect: rotW / Math.max(1e-6, rotH), cosR, sinR, rot };
+}
+
 function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, crop = null, rotateDeg = 0 } = {}) {
   const srcW = imgData?.width || 0;
   const srcH = imgData?.height || 0;
   const src = imgData?.data;
   if (!srcW || !srcH || !src || dstW < 8 || dstH < 8) return null;
 
-  const rot = ((Number(rotateDeg) % 360) + 360) % 360;
   const cX0 = crop ? crop.x0 : 0;
   const cY0 = crop ? crop.y0 : 0;
-  const cW = crop ? Math.max(0.05, crop.x1 - crop.x0) : 1;
-  const cH = crop ? Math.max(0.05, crop.y1 - crop.y0) : 1;
+  const cX1 = crop ? crop.x1 : 1;
+  const cY1 = crop ? crop.y1 : 1;
+  const { wC, hC, rotW, rotH, cosR, sinR, rot } = rotatedCropDims(srcW, srcH, crop, rotateDeg);
+  const cxPx = ((cX0 + cX1) * 0.5) * srcW;
+  const cyPx = ((cY0 + cY1) * 0.5) * srcH;
+  const minPxX = cX0 * srcW;
+  const maxPxX = cX1 * srcW;
+  const minPxY = cY0 * srcH;
+  const maxPxY = cY1 * srcH;
+  const isCardinal = rot === 0 || rot === 90 || rot === 180 || rot === 270;
 
-  // Map a rotated destination coordinate (rx, ry) in [0..dstW) x [0..dstH) back to source pixel (sx, sy)
+  // Map a rotated destination coordinate (rx, ry) in [0..dstW) x [0..dstH) back to source pixel (sx, sy),
+  // returning null if it falls in the empty corner triangles created by an oblique rotation!
   const mapToSrc = (rx, ry) => {
-    const u = rx / dstW;
-    const v = ry / dstH;
-    let uc = u;
-    let vc = v;
-    if (rot === 90) {
-      uc = v;
-      vc = 1 - u;
-    } else if (rot === 180) {
-      uc = 1 - u;
-      vc = 1 - v;
-    } else if (rot === 270) {
-      uc = 1 - v;
-      vc = u;
+    if (isCardinal) {
+      const u = rx / dstW;
+      const v = ry / dstH;
+      let uc = u;
+      let vc = v;
+      if (rot === 90) {
+        uc = v;
+        vc = 1 - u;
+      } else if (rot === 180) {
+        uc = 1 - u;
+        vc = 1 - v;
+      } else if (rot === 270) {
+        uc = 1 - v;
+        vc = u;
+      }
+      const sx = Math.max(0, Math.min(srcW - 1, Math.floor(minPxX + uc * wC)));
+      const sy = Math.max(0, Math.min(srcH - 1, Math.floor(minPxY + vc * hC)));
+      return [sx, sy];
     }
-    const sx = Math.max(0, Math.min(srcW - 1, Math.floor((cX0 + uc * cW) * srcW)));
-    const sy = Math.max(0, Math.min(srcH - 1, Math.floor((cY0 + vc * cH) * srcH)));
+    const dxp = (rx / dstW - 0.5) * rotW;
+    const dyp = (ry / dstH - 0.5) * rotH;
+    const px = cxPx + dxp * cosR + dyp * sinR;
+    const py = cyPx - dxp * sinR + dyp * cosR;
+    if (px < minPxX || px >= maxPxX || py < minPxY || py >= maxPxY) return null;
+    const sx = Math.max(0, Math.min(srcW - 1, Math.floor(px)));
+    const sy = Math.max(0, Math.min(srcH - 1, Math.floor(py)));
     return [sx, sy];
   };
 
@@ -916,9 +951,15 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
       let sr = 0, sg = 0, sb = 0, cnt = 0;
       let badOverlay = 0;
       let waterHits = 0;
+      let outOfCrop = 0;
       for (let oy = 0; oy < 3; oy++) {
         for (let ox = 0; ox < 3; ox++) {
-          const [sx, sy] = mapToSrc(x + subOffsets[ox], y + subOffsets[oy]);
+          const pt = mapToSrc(x + subOffsets[ox], y + subOffsets[oy]);
+          if (!pt) {
+            outOfCrop++;
+            continue;
+          }
+          const [sx, sy] = pt;
           const off = (sy * srcW + sx) * 4;
           const r = src[off];
           const g = src[off + 1];
@@ -942,6 +983,11 @@ function buildEdgeStructureGrid(imgData, dstW, dstH, { maskOverlays = false, cro
         }
       }
       const idx = y * dstW + x;
+      if (outOfCrop > 0 || cnt === 0) {
+        lum[idx] = 245;
+        mask[idx] = 0;
+        continue;
+      }
       const ar = sr / cnt;
       const ag = sg / cnt;
       const ab = sb / cnt;
@@ -1181,30 +1227,38 @@ function evalOrientedCorrAt(baseGrid, tpl, ox, oy) {
   return (dot * invNormT) / Math.sqrt(normB2);
 }
 
-function buildTransformFromCropBox(crop, rotDeg, fullAspect, cropXTL, cropYTL, cropXBR, cropYBR) {
-  const gTL = mercatorToLatLon(cropXTL, cropYTL);
-  const gBR = mercatorToLatLon(cropXBR, cropYBR);
-  const rot = ((Number(rotDeg) % 360) + 360) % 360;
-  let pTL = { x: crop.x0, y: crop.y0 };
-  let pBR = { x: crop.x1, y: crop.y1 };
-  if (rot === 90) {
-    pTL = { x: crop.x0, y: crop.y1 };
-    pBR = { x: crop.x1, y: crop.y0 };
-  } else if (rot === 180) {
-    pTL = { x: crop.x1, y: crop.y1 };
-    pBR = { x: crop.x0, y: crop.y0 };
-  } else if (rot === 270) {
-    pTL = { x: crop.x1, y: crop.y0 };
-    pBR = { x: crop.x0, y: crop.y1 };
-  }
-  return computeHelmertTransform(pTL, pBR, gTL, gBR, { aspect: fullAspect });
+function buildTransformFromCropBox(crop, rotDeg, srcW, srcH, cropXTL, cropYTL, cropXBR, cropYBR) {
+  const fullAspect = srcW / Math.max(1, srcH);
+  const { wC, rotW, rotH, cosR, sinR } = rotatedCropDims(srcW, srcH, crop, rotDeg);
+  const cX = (crop.x0 + crop.x1) * 0.5;
+  const cY = (crop.y0 + crop.y1) * 0.5;
+  const cW = Math.max(0.05, crop.x1 - crop.x0);
+
+  // Map crop center and +0.25*cropWidth along the plan's X-axis through the rotated bounding box into Web Mercator
+  const pCenter = { x: cX, y: cY };
+  const pRight = { x: cX + cW * 0.25, y: cY };
+  const gCenter = mercatorToLatLon((cropXTL + cropXBR) * 0.5, (cropYTL + cropYBR) * 0.5);
+
+  const uRight = 0.5 + (0.25 * wC * cosR) / Math.max(1e-6, rotW);
+  const vRight = 0.5 + (0.25 * wC * sinR) / Math.max(1e-6, rotH);
+  // Note: cropYTL is North (larger Mercator Y), cropYBR is South (smaller Mercator Y)
+  const xRight = cropXTL + uRight * (cropXBR - cropXTL);
+  const yRight = cropYTL + vRight * (cropYBR - cropYTL);
+  const gRight = mercatorToLatLon(xRight, yRight);
+
+  return computeHelmertTransform(pCenter, pRight, gCenter, gRight, { aspect: fullAspect });
+}
+
+function angleDiffDeg(a, b) {
+  const d = Math.abs((((a - b) % 360) + 540) % 360 - 180);
+  return d;
 }
 
 /**
  * Align a plan ImageData onto a reference basemap ImageData covering `basemapMercBounds`
  * ({ minX, maxX, minY, maxY } in EPSG:3857 Web Mercator meters, where minY is South and maxY is North).
- * Supports multi-orientation (0/90/180/270 deg), physical scale bounds, coastline/water + oriented road edges,
- * and strict second-peak isolation to prevent false positives (100 % AI-free).
+ * Supports arbitrary rotations (0..360 deg with optional fine angle refinement), physical scale bounds,
+ * coastline/water + oriented road edges, and strict second-peak isolation (100 % AI-free).
  */
 export function matchPlanImageToBasemap(
   planImgData,
@@ -1212,6 +1266,7 @@ export function matchPlanImageToBasemap(
   basemapMercBounds,
   {
     rotations = [0],
+    fineAngleDeltas = null,
     minFracW = 0.2,
     maxFracW = 0.94,
     numScales = 15,
@@ -1229,11 +1284,7 @@ export function matchPlanImageToBasemap(
   if (!planImgData?.width || !planImgData?.height || !basemapImgData?.width || !basemapImgData?.height || !basemapMercBounds) {
     return null;
   }
-  const fullAspect = planImgData.width / planImgData.height;
   const crop = detectPlanMapCrop(planImgData);
-  const cropWFrac = Math.max(0.15, crop.x1 - crop.x0);
-  const cropHFrac = Math.max(0.15, crop.y1 - crop.y0);
-  const cropAspect0 = (planImgData.width * cropWFrac) / (planImgData.height * cropHFrac);
 
   const baseAspect = basemapImgData.width / basemapImgData.height;
   const cw = Math.max(80, Math.round(coarseBaseW));
@@ -1244,6 +1295,12 @@ export function matchPlanImageToBasemap(
   const spanX = basemapMercBounds.maxX - basemapMercBounds.minX;
   const spanY = basemapMercBounds.maxY - basemapMercBounds.minY;
   const rotList = Array.isArray(rotations) && rotations.length ? rotations : [0];
+  const hasObliqueRot = rotList.some((r) => Math.abs(r % 90) > 0.1);
+  const angleDeltas = Array.isArray(fineAngleDeltas)
+    ? fineAngleDeltas
+    : hasObliqueRot
+      ? [-4, -2, 0, 2, 4]
+      : [0];
 
   const logMin = Math.log(Math.max(0.12, minFracW));
   const logMax = Math.log(Math.min(0.98, maxFracW));
@@ -1262,20 +1319,18 @@ export function matchPlanImageToBasemap(
   }
 
   for (const rotDeg of rotList) {
-    const rot = ((Number(rotDeg) % 360) + 360) % 360;
-    const isSwapped = rot === 90 || rot === 270;
-    const rotAspect = isSwapped ? 1 / cropAspect0 : cropAspect0;
-    const pageFracW = isSwapped ? cropHFrac : cropWFrac;
+    const { rot, rotW, rotAspect } = rotatedCropDims(planImgData.width, planImgData.height, crop, rotDeg);
+    const fullWidthFactor = planImgData.width / Math.max(1, rotW);
 
     for (let si = 0; si < numScales; si++) {
       const fracW = Math.exp(logMin + ((logMax - logMin) * si) / Math.max(1, numScales - 1));
       // Physical scale guard: check implied full-page width in Mercator meters
-      const impliedFullMercW = (fracW * spanX) / pageFracW;
+      const impliedFullMercW = fracW * spanX * fullWidthFactor;
       if (impliedFullMercW < minMercW || impliedFullMercW > maxMercW) continue;
 
       const tw = Math.round(cw * fracW);
       const th = Math.round(tw / rotAspect);
-      if (tw < 24 || th < 16 || tw >= cw + 12 || th >= ch + 12) continue;
+      if (tw < 24 || th < 16 || tw >= cw + 14 || th >= ch + 14) continue;
       const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop, rotateDeg: rot });
       if (!tplGrid) continue;
       const tpl = sampleTemplatePoints(tplGrid, 2);
@@ -1317,20 +1372,20 @@ export function matchPlanImageToBasemap(
   const stdScore = Math.sqrt(Math.max(1e-6, scoreSqSum / scoreCount - meanScore * meanScore));
 
   coarsePeaks.sort((a, b) => b.score - a.score);
-  // Pick top 4 diverse coarse seeds (different rotations/positions/scales)
+  // Pick top 5 diverse coarse seeds (different rotations/positions/scales)
   const topSeeds = [];
   for (const pk of coarsePeaks) {
-    if (topSeeds.length >= 4) break;
+    if (topSeeds.length >= 5) break;
     const isDup = topSeeds.some(
       (s) =>
-        s.rot === pk.rot &&
+        angleDiffDeg(s.rot, pk.rot) <= 12 &&
         Math.abs(s.fracW - pk.fracW) / Math.max(s.fracW, 1e-4) < 0.14 &&
         Math.hypot(s.ox + s.tw / 2 - (pk.ox + pk.tw / 2), s.oy + s.th / 2 - (pk.oy + pk.th / 2)) < Math.max(10, s.tw * 0.16)
     );
     if (!isDup) topSeeds.push(pk);
   }
 
-  // Stage 2: Fine refinement around top coarse seeds
+  // Stage 2: Fine refinement around top coarse seeds (scale + position + angle!)
   const fw = Math.max(cw, Math.round(fineBaseW));
   const fh = Math.max(ch, Math.round(fw / baseAspect));
   const baseFine = buildEdgeStructureGrid(basemapImgData, fw, fh, { maskOverlays: false });
@@ -1338,41 +1393,45 @@ export function matchPlanImageToBasemap(
 
   const scaleRatio = fw / cw;
   let best = null;
-  const fineMults = [0.92, 0.95, 0.98, 1.0, 1.02, 1.05, 1.08];
+  const fineMults = hasObliqueRot ? [0.94, 0.98, 1.0, 1.02, 1.06] : [0.92, 0.95, 0.98, 1.0, 1.02, 1.05, 1.08];
 
   for (const seed of topSeeds) {
     const cxFine = (seed.ox + seed.tw / 2) * scaleRatio;
     const cyFine = (seed.oy + seed.th / 2) * scaleRatio;
-    const isSwapped = seed.rot === 90 || seed.rot === 270;
-    const pageFracW = isSwapped ? cropHFrac : cropWFrac;
 
-    for (const mult of fineMults) {
-      const fracW = seed.fracW * mult;
-      if (fracW < 0.1 || fracW > 1.05) continue;
-      const impliedFullMercW = (fracW * spanX) / pageFracW;
-      if (impliedFullMercW < minMercW || impliedFullMercW > maxMercW) continue;
+    for (const dAng of angleDeltas) {
+      const candRot = (((seed.rot + dAng) % 360) + 360) % 360;
+      const { rotW, rotAspect } = rotatedCropDims(planImgData.width, planImgData.height, crop, candRot);
+      const fullWidthFactor = planImgData.width / Math.max(1, rotW);
 
-      const tw = Math.round(fw * fracW);
-      const th = Math.round(tw / seed.rotAspect);
-      if (tw < 28 || th < 20) continue;
-      const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop, rotateDeg: seed.rot });
-      if (!tplGrid) continue;
-      const tpl = sampleTemplatePoints(tplGrid, 2);
-      if (!tpl) continue;
+      for (const mult of fineMults) {
+        const fracW = seed.fracW * mult;
+        if (fracW < 0.1 || fracW > 1.05) continue;
+        const impliedFullMercW = fracW * spanX * fullWidthFactor;
+        if (impliedFullMercW < minMercW || impliedFullMercW > maxMercW) continue;
 
-      const oxCenter = Math.round(cxFine - tw / 2);
-      const oyCenter = Math.round(cyFine - th / 2);
-      const oxMin = Math.max(-tpl.minX, oxCenter - 10);
-      const oxMax = Math.min(fw - 1 - tpl.maxX, oxCenter + 10);
-      const oyMin = Math.max(-tpl.minY, oyCenter - 10);
-      const oyMax = Math.min(fh - 1 - tpl.maxY, oyCenter + 10);
-      if (oxMax < oxMin || oyMax < oyMin) continue;
+        const tw = Math.round(fw * fracW);
+        const th = Math.round(tw / rotAspect);
+        if (tw < 28 || th < 20) continue;
+        const tplGrid = buildEdgeStructureGrid(planImgData, tw, th, { maskOverlays: true, crop, rotateDeg: candRot });
+        if (!tplGrid) continue;
+        const tpl = sampleTemplatePoints(tplGrid, 2);
+        if (!tpl) continue;
 
-      for (let oy = oyMin; oy <= oyMax; oy++) {
-        for (let ox = oxMin; ox <= oxMax; ox++) {
-          const sc = evalOrientedCorrAt(baseFine, tpl, ox, oy);
-          if (!best || sc > best.score) {
-            best = { score: sc, ox, oy, tw, th, fracW, rot: seed.rot, seedCoarseScore: seed.score };
+        const oxCenter = Math.round(cxFine - tw / 2);
+        const oyCenter = Math.round(cyFine - th / 2);
+        const oxMin = Math.max(-tpl.minX, oxCenter - 10);
+        const oxMax = Math.min(fw - 1 - tpl.maxX, oxCenter + 10);
+        const oyMin = Math.max(-tpl.minY, oyCenter - 10);
+        const oyMax = Math.min(fh - 1 - tpl.maxY, oyCenter + 10);
+        if (oxMax < oxMin || oyMax < oyMin) continue;
+
+        for (let oy = oyMin; oy <= oyMax; oy++) {
+          for (let ox = oxMin; ox <= oxMax; ox++) {
+            const sc = evalOrientedCorrAt(baseFine, tpl, ox, oy);
+            if (!best || sc > best.score) {
+              best = { score: sc, ox, oy, tw, th, fracW, rot: candRot, seedCoarseScore: seed.score };
+            }
           }
         }
       }
@@ -1382,14 +1441,14 @@ export function matchPlanImageToBasemap(
   if (!best) return null;
 
   // Same-resolution peak isolation check: compare winning seed's coarse score against the strongest
-  // spatially distinct (or differently rotated) coarse peak so fine-vs-coarse resolution shifts never distort the ratio!
+  // spatially distinct (or clearly differently rotated > 18°) coarse peak
   const bestCxC = (best.ox + best.tw / 2) / scaleRatio;
   const bestCyC = (best.oy + best.th / 2) / scaleRatio;
   const bestTwC = best.tw / scaleRatio;
   let secondBestScore = meanScore;
   for (const pk of coarsePeaks) {
     const distC = Math.hypot(pk.ox + pk.tw / 2 - bestCxC, pk.oy + pk.th / 2 - bestCyC);
-    const isDistinct = pk.rot !== best.rot || distC > Math.max(14, bestTwC * 0.26);
+    const isDistinct = angleDiffDeg(pk.rot, best.rot) > 18 || distC > Math.max(14, bestTwC * 0.26);
     if (isDistinct) {
       secondBestScore = pk.score;
       break;
@@ -1405,7 +1464,7 @@ export function matchPlanImageToBasemap(
   const cropXBR = basemapMercBounds.minX + ((best.ox + best.tw) / fw) * spanX;
   const cropYBR = basemapMercBounds.maxY - ((best.oy + best.th) / fh) * spanY;
 
-  const tf = buildTransformFromCropBox(crop, best.rot, fullAspect, cropXTL, cropYTL, cropXBR, cropYBR);
+  const tf = buildTransformFromCropBox(crop, best.rot, planImgData.width, planImgData.height, cropXTL, cropYTL, cropXBR, cropYBR);
   if (!tf) return null;
 
   return {
@@ -1413,7 +1472,7 @@ export function matchPlanImageToBasemap(
     score: Number(best.score.toFixed(3)),
     psr: Number(psr.toFixed(2)),
     peakRatio: Number(peakRatio.toFixed(2)),
-    rotationDeg: best.rot,
+    rotationDeg: Number(best.rot.toFixed(2)),
     crop,
     matchedBox: { x: best.ox / fw, y: best.oy / fh, w: best.tw / fw, h: best.th / fh },
   };

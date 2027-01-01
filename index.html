@@ -149,8 +149,11 @@
             <button id="btn-force-ocr" class="btn btn-small btn-secondary" type="button" title="Kør lokal dansk Tesseract OCR på billedet (hvis PDF-tekst mangler)">
               🔤 Kør dansk OCR
             </button>
-            <button id="btn-auto-overlay" class="btn btn-small btn-secondary" type="button" title="Læg automatisk nord-op skilteplan oven på baggrundskortet (uden AI)">
+            <button id="btn-auto-overlay" class="btn btn-small btn-secondary" type="button" title="Læg automatisk skilteplan oven på baggrundskortet (5 forsøg inkl. 360° og OCR — uden AI)">
               🧲 Auto-overlay
+            </button>
+            <button id="btn-stop-overlay" class="btn btn-small btn-danger hidden" type="button" title="Afbryd automatisk overlay-søgning">
+              ⏹ Stop søgning
             </button>
             <button id="btn-start-calibrate" class="btn btn-small btn-secondary" type="button" title="Kalibrér skilteplanen oven på kortet med 2 klik-par">
               🎯 2-punkts overlay
@@ -337,6 +340,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20270101j"></script>
+    <script type="module" src="app.js?v=20270101k"></script>
   </body>
 </html>

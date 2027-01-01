@@ -274,6 +274,96 @@ export function detectClosureFeaturesFromImageData(
     }
   }
 
+// Trace a straight black/dark leader line ("callout pin") extending outward from an O45 barrier icon
+// toward its actual anchor dot on the road (common on 1:10.000+ Danish roadwork plans like Brønderslev/CAD plans).
+function traceO45CalloutTip(data, width, height, box) {
+  const cx = (box.minX + box.maxX) * 0.5;
+  const cy = (box.minY + box.maxY) * 0.5;
+  const isDark = (x, y) => {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix < 1 || ix >= width - 1 || iy < 1 || iy >= height - 1) return false;
+    const o = (iy * width + ix) * 4;
+    const r = data[o];
+    const g = data[o + 1];
+    const b = data[o + 2];
+    return r < 95 && g < 95 && b < 95 && Math.max(r, g, b) - Math.min(r, g, b) < 35;
+  };
+  const isDarkNear = (x, y) => {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (isDark(x + dx, y + dy)) return true;
+      }
+    }
+    return false;
+  };
+
+  // Sample perimeter points just outside the O45 barrier bounding box (two rings: 6 px and 14 px,
+  // so callout pins starting past a yellow Z93 warning lamp on the bottom edge of the barrier are also caught!)
+  const seeds = [];
+  for (const pad of [6, 14]) {
+    const x0 = Math.max(2, Math.floor(box.minX - pad));
+    const x1 = Math.min(width - 3, Math.ceil(box.maxX + pad));
+    const y0 = Math.max(2, Math.floor(box.minY - pad));
+    const y1 = Math.min(height - 3, Math.ceil(box.maxY + pad));
+    for (let x = x0; x <= x1; x += 2) {
+      if (isDark(x, y0)) seeds.push([x, y0]);
+      if (isDark(x, y1)) seeds.push([x, y1]);
+    }
+    for (let y = y0 + 2; y < y1; y += 2) {
+      if (isDark(x0, y)) seeds.push([x0, y]);
+      if (isDark(x1, y)) seeds.push([x1, y]);
+    }
+  }
+  if (!seeds.length) return null;
+
+  const minLen = Math.max(24, Math.min(width, height) * 0.018);
+  const maxLen = Math.min(260, Math.max(width, height) * 0.13);
+  let bestTip = null;
+  let bestLen = 0;
+
+  for (const [sx, sy] of seeds) {
+    const outAng = Math.atan2(sy - cy, sx - cx);
+    // Cast rays in a ±55° cone pointing outward from the O45 icon in 5° increments
+    for (let dDeg = -55; dDeg <= 55; dDeg += 5) {
+      const ang = outAng + (dDeg * Math.PI) / 180;
+      const ux = Math.cos(ang);
+      const uy = Math.sin(ang);
+      let len = 0;
+      let misses = 0;
+      let lastHit = 0;
+      for (let t = 2; t <= maxLen; t += 2) {
+        const px = sx + ux * t;
+        const py = sy + uy * t;
+        if (isDarkNear(px, py)) {
+          lastHit = t;
+          misses = 0;
+        } else {
+          misses++;
+          if (misses >= 3) break;
+        }
+      }
+      len = lastHit;
+      if (len >= minLen && len > bestLen) {
+        // Reject thick solid black borders/title-blocks by checking that the line is narrow perpendicular to its direction
+        const midX = sx + ux * (len * 0.5);
+        const midY = sy + uy * (len * 0.5);
+        const perpDark =
+          (isDark(midX - uy * 5, midY + ux * 5) ? 1 : 0) +
+          (isDark(midX + uy * 5, midY - ux * 5) ? 1 : 0);
+        if (perpDark === 2) continue;
+        bestLen = len;
+        bestTip = {
+          nx: Number(Math.max(0, Math.min(1, (sx + ux * len) / width)).toFixed(5)),
+          ny: Number(Math.max(0, Math.min(1, (sy + uy * len) / height)).toFixed(5)),
+          lenPx: Math.round(len),
+        };
+      }
+    }
+  }
+  return bestTip;
+}
+
   // Merge nearby O45 stripe pieces (an O45 barrier has 3-6 red stripes separated by white stripes!)
   const mergedO45 = [];
   const used = new Uint8Array(o45Candidates.length);
@@ -292,9 +382,21 @@ export function detectClosureFeaturesFromImageData(
     if (cluster.length >= 2) {
       const avgX = cluster.reduce((s, c) => s + c.nx, 0) / cluster.length;
       const avgY = cluster.reduce((s, c) => s + c.ny, 0) / cluster.length;
+      let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
+      for (const c of cluster) {
+        const px = c.nx * width;
+        const py = c.ny * height;
+        const r = Math.max(8, (c.spanPx || 12) * 0.5);
+        if (px - r < bMinX) bMinX = px - r;
+        if (px + r > bMaxX) bMaxX = px + r;
+        if (py - r < bMinY) bMinY = py - r;
+        if (py + r > bMaxY) bMaxY = py + r;
+      }
+      const calloutTip = traceO45CalloutTip(data, width, height, { minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY });
       mergedO45.push({
         nx: Number(avgX.toFixed(5)),
         ny: Number(avgY.toFixed(5)),
+        calloutTip: calloutTip || null,
         stripes: cluster.length,
         source: 'o45-stripe-cluster',
       });

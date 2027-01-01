@@ -29,11 +29,11 @@ import {
   createRotatedPlanLeafletLayer,
   estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
-} from './geo-overlay.js?v=20270101h';
+} from './geo-overlay.js?v=20270101k';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
-} from './cv-detect.js?v=20261231b';
+} from './cv-detect.js?v=20270101k';
 import {
   polyLengthM,
   trimOsrmRouteToPreferredRoad,
@@ -1282,19 +1282,24 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
       [proj.o45Points[0].lat, proj.o45Points[0].lon],
       [proj.o45Points[1].lat, proj.o45Points[1].lon],
     ];
-    // When 2+ O45 candidates exist and a primary road is known (e.g. Blåsigvej), prefer the pair actually sitting ON that road
+    // Scale-aware road snap for O45 barriers: tight 42 m on dense city plans (e.g. Blåsigvej),
+    // up to 320 m perpendicular onto the named primary road on 1:10.000+ overview plans (e.g. Hylholtvej with callout pins!)
+    const scaleM = tf.scaleMPerUnit || 1000;
+    const strictLimitM = Math.max(42, Math.min(320, Math.round(scaleM * 0.032)));
+    const fallbackLimitM = Math.max(75, Math.min(420, Math.round(scaleM * 0.045)));
+    const queryRadiusM = Math.max(120, fallbackLimitM + 60);
+
     if (preferredRoad && proj.o45Points.length >= 2 && $('chk-snap-road')?.checked) {
       const snappedAll = [];
       for (const pt of proj.o45Points.slice(0, 6)) {
         try {
-          const sn = await snapCoordToNamedRoadOsm(pt, [preferredRoad], 120, { maxSnapM: 75 });
-          if (sn && sn.distFromCoordM <= 75) {
+          const sn = await snapCoordToNamedRoadOsm(pt, [preferredRoad], queryRadiusM, { maxSnapM: fallbackLimitM });
+          if (sn && sn.distFromCoordM <= fallbackLimitM) {
             snappedAll.push({ lat: sn.lat, lon: sn.lon, dist: sn.distFromCoordM, weight: pt.weight || 1 });
           }
         } catch {}
       }
-      // Prefer barriers within 42 m of the primary road so stray detections on parallel streets (~70 m away) are excluded
-      const strictOnRoad = snappedAll.filter((p) => p.dist <= 42);
+      const strictOnRoad = snappedAll.filter((p) => p.dist <= strictLimitM);
       const onRoad = strictOnRoad.length >= 2 ? strictOnRoad : snappedAll;
       if (onRoad.length >= 2) {
         // Pick the two road-snapped O45 barriers spanning the work zone (18..1500 m apart)
@@ -1550,6 +1555,18 @@ function computeOverlayPhysicalConstraints(active, parsed, resolved, center) {
   return { expectedMercW, minKnownMercW };
 }
 
+let overlaySearchAborted = false;
+const yieldToBrowser = () => new Promise((r) => setTimeout(r, 0));
+
+function setOverlaySearchingUI(isSearching) {
+  $('btn-stop-overlay')?.classList.toggle('hidden', !isSearching);
+}
+
+$('btn-stop-overlay')?.addEventListener('click', () => {
+  overlaySearchAborted = true;
+  setStatus('Stopper automatisk overlay-søgning...');
+});
+
 async function tryImageBasedAutoOverlay(
   active,
   center,
@@ -1588,61 +1605,139 @@ async function tryImageBasedAutoOverlay(
 
   let best = null;
   const qualityOf = (m) => (m ? m.score * Math.min(1.5, m.psr / 6) * Math.min(1.35, m.peakRatio || 1) : -1);
-  const tryMatchOnBasemap = (base, w, rotations) =>
+  const tryMatchOnBasemap = (base, w, rotations, extraOpts = {}) =>
     base
       ? matchPlanImageToBasemap(planImgData, base.imgData, base.mercBounds, {
           rotations,
           minMercW: w.minMercW,
           maxMercW: w.maxMercW,
           mustContainLatLon: center,
+          ...extraOpts,
         })
       : null;
 
-  // Pass 1: Primary orientation(s) — portrait plans always try all 4 cardinal angles; landscape tries 0° first for speed
+  // Forsøg 1/5: Hurtig standard-søgning i 0° / 90° / 180° / 270° mod OpenStreetMap
   const primaryRots = isPortrait ? [0, 90, 270, 180] : [0];
-  const cachedBases = [];
+  const cachedOsmBases = [];
 
   for (const w of windows) {
-    onProgress?.(`Matcher kortgeometri (${w.label}${isPortrait ? ', 0°/90°/180°/270°' : ''})...`);
-    let base = await fetchOsmBasemapForMatching(center, w.halfSpanMercM, w.zoom);
-    let m = tryMatchOnBasemap(base, w, primaryRots);
-
-    // Also try Dataforsyningen Basis_kort when token is saved and OSM did not yield a strong lock
-    if (hasDfToken && (!m || m.score < 0.5)) {
-      const dfBase = await fetchDfWmsBasemapForMatching(center, w.halfSpanMercM);
-      if (dfBase) {
-        const dfMatch = tryMatchOnBasemap(dfBase, w, primaryRots);
-        if (dfMatch && qualityOf(dfMatch) > qualityOf(m)) {
-          m = dfMatch;
-          base = dfBase;
-        }
-      }
-    }
-    cachedBases.push({ w, base });
+    if (overlaySearchAborted) return null;
+    onProgress?.(`Forsøg 1/5: Matcher kortgeometri (${w.label}${isPortrait ? ', 0°/90°/180°/270°' : ''})...`);
+    await yieldToBrowser();
+    const base = await fetchOsmBasemapForMatching(center, w.halfSpanMercM, w.zoom);
+    cachedOsmBases.push({ w, base });
+    const m = tryMatchOnBasemap(base, w, primaryRots);
     if (m && qualityOf(m) > qualityOf(best)) {
-      best = { ...m, scaleLabel: w.label, source: base?.source || 'OpenStreetMap' };
+      best = { ...m, scaleLabel: w.label, source: 'OpenStreetMap' };
     }
-    if (best && best.score >= 0.52 && best.psr >= 7.0 && (best.peakRatio || 1) >= 1.25) break;
+    if (best && best.score >= 0.52 && best.psr >= 7.0 && (best.peakRatio || 1) >= 1.25) return best;
   }
 
-  // Pass 2: For landscape plans that did not match at 0°, also test rotated orientations (90°/270°/180°) on already-fetched basemaps!
+  // For liggende kort: prøv også 90°/270°/180° i Forsøg 1 før vi går til fuld 360°
   if (!best && !isPortrait) {
-    for (const { w, base } of cachedBases) {
+    for (const { w, base } of cachedOsmBases) {
+      if (overlaySearchAborted) return null;
       if (!base) continue;
-      onProgress?.(`Prøver roteret billedmatch 90°/180°/270° (${w.label})...`);
+      onProgress?.(`Forsøg 1/5: Prøver 90°/180°/270° (${w.label})...`);
+      await yieldToBrowser();
       const m = tryMatchOnBasemap(base, w, [90, 270, 180]);
       if (m && qualityOf(m) > qualityOf(best)) {
-        best = { ...m, scaleLabel: w.label, source: base.source || 'OpenStreetMap' };
+        best = { ...m, scaleLabel: w.label, source: 'OpenStreetMap' };
       }
-      if (best && best.score >= 0.52 && best.psr >= 7.0) break;
+      if (best && best.score >= 0.52 && best.psr >= 7.0) return best;
+    }
+  }
+  if (best) return best;
+
+  // Forsøg 2/5: Fuld 360°-scanning i 10°-trin (alle 36 vinkler + ±2°/±4° fin-forfining) mod allerede hentede OSM-kort!
+  const all36Angles = Array.from({ length: 36 }, (_, i) => i * 10);
+  for (const { w, base } of cachedOsmBases) {
+    if (overlaySearchAborted) return null;
+    if (!base) continue;
+    onProgress?.(`Forsøg 2/5: Scanner alle 360° vinkler (${w.label})...`);
+    await yieldToBrowser();
+    const m = tryMatchOnBasemap(base, w, all36Angles, {
+      numScales: 10,
+      coarseBaseW: 145,
+      fineBaseW: 340,
+      fineAngleDeltas: [-4, -2, 0, 2, 4],
+    });
+    if (m && qualityOf(m) > qualityOf(best)) {
+      best = { ...m, scaleLabel: w.label, source: 'OpenStreetMap 360°' };
+    }
+    if (best) return best;
+  }
+
+  // Forsøg 3/5: Skift baggrundskort til Dataforsyningens rene Basis_kort (både rette og skrå 360°-vinkler)
+  if (hasDfToken) {
+    const cachedDfBases = [];
+    for (const w of windows) {
+      if (overlaySearchAborted) return null;
+      onProgress?.(`Forsøg 3/5: Prøver DK Skærmkort Basis_kort (${w.label})...`);
+      await yieldToBrowser();
+      const dfBase = await fetchDfWmsBasemapForMatching(center, w.halfSpanMercM);
+      if (!dfBase) continue;
+      cachedDfBases.push({ w, base: dfBase });
+      const m = tryMatchOnBasemap(dfBase, w, [0, 90, 270, 180]);
+      if (m && qualityOf(m) > qualityOf(best)) {
+        best = { ...m, scaleLabel: w.label, source: 'DK Skærmkort' };
+      }
+      if (best) return best;
+    }
+    for (const { w, base } of cachedDfBases) {
+      if (overlaySearchAborted) return null;
+      onProgress?.(`Forsøg 3/5: Scanner 360° på DK Skærmkort (${w.label})...`);
+      await yieldToBrowser();
+      const m = tryMatchOnBasemap(base, w, all36Angles, {
+        numScales: 10,
+        coarseBaseW: 145,
+        fineBaseW: 340,
+        fineAngleDeltas: [-4, -2, 0, 2, 4],
+      });
+      if (m && qualityOf(m) > qualityOf(best)) {
+        best = { ...m, scaleLabel: w.label, source: 'DK Skærmkort 360°' };
+      }
+      if (best) return best;
+    }
+  }
+
+  // Forsøg 4/5: Udvidet søgeområde (hvis tekst-opslaget ramte 2–3 km ved siden af på en lang landevej)
+  if (!expectedMercW) {
+    const wideSpan = preferRegional ? 14000 : 6500;
+    const wideWin = {
+      label: 'udvidet område',
+      halfSpanMercM: wideSpan,
+      zoom: chooseOsmZoomForSpan(wideSpan),
+      minMercW: Math.max(minKnownMercW, 1200),
+      maxMercW: wideSpan * 2.1,
+    };
+    if (!overlaySearchAborted) {
+      onProgress?.('Forsøg 4/5: Udvider søgeområdet (0°/90°/180°/270° + 360°)...');
+      await yieldToBrowser();
+      const wideBase = await fetchOsmBasemapForMatching(center, wideWin.halfSpanMercM, wideWin.zoom);
+      if (wideBase && !overlaySearchAborted) {
+        const mCard = tryMatchOnBasemap(wideBase, wideWin, [0, 90, 270, 180], { containMargin: 0.35 });
+        if (mCard) return { ...mCard, scaleLabel: wideWin.label, source: 'OpenStreetMap (udvidet)' };
+        await yieldToBrowser();
+        if (!overlaySearchAborted) {
+          const m360 = tryMatchOnBasemap(wideBase, wideWin, all36Angles, {
+            numScales: 10,
+            coarseBaseW: 145,
+            fineBaseW: 340,
+            fineAngleDeltas: [-4, -2, 0, 2, 4],
+            containMargin: 0.35,
+          });
+          if (m360) return { ...m360, scaleLabel: wideWin.label, source: 'OpenStreetMap 360° (udvidet)' };
+        }
+      }
     }
   }
 
   return best;
 }
 
-// Unified, strictly verified zero-AI overlay pipeline:
-// 1) GeoPDF -> 2) Multi-scale & multi-orientation image matching -> 3) Intersection + map-label Helmert (with extra OCR if needed)
+// Unified, strictly verified 5-stage zero-AI overlay pipeline:
+// 1) GeoPDF -> 2) Image match (cardinal, 360°, DK Basis_kort, widened) -> 3) Deep OCR + intersection/label RANSAC
 async function resolveBestVerifiedOverlay(
   active,
   center,
@@ -1654,95 +1749,105 @@ async function resolveBestVerifiedOverlay(
   }
   if (!center || !Number.isFinite(center.lat) || !Number.isFinite(center.lon)) return null;
 
-  const pageAspect =
-    active.textInfo?.pageWidth && active.textInfo?.pageHeight
-      ? active.textInfo.pageWidth / active.textInfo.pageHeight
-      : active.canvas?.width && active.canvas?.height
-        ? active.canvas.width / active.canvas.height
-        : 1;
-  const { expectedMercW, minKnownMercW } = computeOverlayPhysicalConstraints(active, parsed, resolved, center);
-  const minMercW = expectedMercW ? Math.max(minKnownMercW, expectedMercW * 0.5) : minKnownMercW;
-  const maxMercW = expectedMercW ? expectedMercW * 1.75 : 40000;
+  overlaySearchAborted = false;
+  setOverlaySearchingUI(true);
+  try {
+    const pageAspect =
+      active.textInfo?.pageWidth && active.textInfo?.pageHeight
+        ? active.textInfo.pageWidth / active.textInfo.pageHeight
+        : active.canvas?.width && active.canvas?.height
+          ? active.canvas.width / active.canvas.height
+          : 1;
+    const { expectedMercW, minKnownMercW } = computeOverlayPhysicalConstraints(active, parsed, resolved, center);
+    const minMercW = expectedMercW ? Math.max(minKnownMercW, expectedMercW * 0.5) : minKnownMercW;
+    const maxMercW = expectedMercW ? expectedMercW * 1.75 : 40000;
 
-  // Step 1: Multi-scale, multi-orientation image matching (handles OSM, DK Skærmkort, MapCentia, 0/90/180/270 deg)
-  if (active.canvas) {
-    const preferRegional = Boolean(
-      parsed?.betweenPlaces ||
-        (parsed?.distanceMeters || 0) >= 1200 ||
-        (active.cvResult?.yellowSigns?.length || 0) >= 6
-    );
-    const imgMatch = await tryImageBasedAutoOverlay(active, center, {
-      parsed,
-      resolved,
-      preferRegional,
-      onProgress,
-    });
-    if (imgMatch?.transform) {
-      const scaleTxt = parsed?.mapScale ? ` · 1:${parsed.mapScale}` : '';
-      return {
-        transform: imgMatch.transform,
-        label: `Verificeret billedmatch (${imgMatch.source}${scaleTxt})`,
-        kind: 'image',
-        confidence: 'high',
-        score: imgMatch.score,
-        psr: imgMatch.psr,
-      };
-    }
-  }
-
-  // Step 2: Intersection & map-label Helmert (handles arbitrary-angle CAD plans, faint maps, aerial overlays)
-  if (allowExtraOcr && active.canvas && (active.textInfo?.mapLabels?.length || 0) < 4 && !active.ocrAttempted) {
-    onProgress?.('Kører ekstra kort-OCR for at finde vejkryds og ankerpunkter...');
-    active.ocrAttempted = true;
-    try {
-      const extraOcr = await runDanishOcrOnCanvas(active.canvas, {
+    // Forsøg 1–4: Multi-scale, multi-orientation (inkl. 360°), DK Basis_kort & udvidet billedmatch
+    if (active.canvas && !overlaySearchAborted) {
+      const preferRegional = Boolean(
+        parsed?.betweenPlaces ||
+          (parsed?.distanceMeters || 0) >= 1200 ||
+          (active.cvResult?.yellowSigns?.length || 0) >= 6
+      );
+      const imgMatch = await tryImageBasedAutoOverlay(active, center, {
+        parsed,
+        resolved,
+        preferRegional,
         onProgress,
-        tryRotations: true,
       });
-      if (extraOcr?.text && !active.ocrText) active.ocrText = extraOcr.text;
-      if (Array.isArray(extraOcr?.mapLabels) && extraOcr.mapLabels.length) {
-        active.textInfo = active.textInfo || { fullText: '', titleBlockText: '', mapLabels: [], charCount: 0 };
-        active.textInfo.mapLabels = [...(active.textInfo.mapLabels || []), ...extraOcr.mapLabels];
+      if (imgMatch?.transform) {
+        const scaleTxt = parsed?.mapScale ? ` · 1:${parsed.mapScale}` : '';
+        return {
+          transform: imgMatch.transform,
+          label: `Verificeret billedmatch (${imgMatch.source}${scaleTxt})`,
+          kind: 'image',
+          confidence: 'high',
+          score: imgMatch.score,
+          psr: imgMatch.psr,
+        };
       }
-    } catch {}
-  }
+    }
 
-  if ((active.textInfo?.mapLabels?.length || 0) >= 2) {
-    onProgress?.('Krydstjekker vejkryds og stednavne på planen (Helmert RANSAC)...');
-    try {
-      const searchRadiusM = expectedMercW ? Math.max(8000, Math.round(expectedMercW * 0.7)) : 14000;
-      const matched = await findAnchorPairsFromPdfLabels(active.textInfo.mapLabels, center, {
-        municipality: resolved?.municipality || '',
-        postcode: resolved?.postcode || '',
-        searchRadiusM,
-      });
-      const autoTf = selectBestAutoTransform(matched, {
-        aspect: pageAspect,
-        minMercW,
-        maxMercW,
-        mustContainLatLon: center,
-      });
-      if (autoTf) {
-        const distFrom0 = Math.min(autoTf.rotationDeg, 360 - autoTf.rotationDeg);
-        const rmsOk = !Number.isFinite(autoTf.rmsErrorM) || autoTf.rmsErrorM <= Math.max(220, autoTf.scaleMPerUnit * 0.13);
-        const isStrictlyVerified =
-          (autoTf.verifiedInliers >= 1 && rmsOk) ||
-          (autoTf.isPlacePair && distFrom0 <= 12);
-        if (isStrictlyVerified) {
-          const rmsTxt = autoTf.inlierCount >= 3 && Number.isFinite(autoTf.rmsErrorM) ? ` · ±${autoTf.rmsErrorM} m` : '';
-          return {
-            transform: autoTf,
-            label: `Verificeret kortmatch (${autoTf.matchedPair.join(' + ')}${rmsTxt})`,
-            kind: 'labels',
-            confidence: autoTf.verifiedInliers >= 1 ? 'high' : 'medium',
-            autoTf,
-          };
+    if (overlaySearchAborted) return null;
+
+    // Forsøg 5/5: Dyb kort-OCR + OpenStreetMap vejkryds- og stednavns-RANSAC (løser også skrå CAD-stregkort som Hylholtvej & luftfotos!)
+    if (allowExtraOcr && active.canvas && (active.textInfo?.mapLabels?.length || 0) < 4 && !active.ocrAttempted) {
+      onProgress?.('Forsøg 5/5: Kører dyb kort-OCR for at finde vejkryds og ankerpunkter...');
+      await yieldToBrowser();
+      active.ocrAttempted = true;
+      try {
+        const extraOcr = await runDanishOcrOnCanvas(active.canvas, {
+          onProgress,
+          tryRotations: true,
+        });
+        if (extraOcr?.text && !active.ocrText) active.ocrText = extraOcr.text;
+        if (Array.isArray(extraOcr?.mapLabels) && extraOcr.mapLabels.length) {
+          active.textInfo = active.textInfo || { fullText: '', titleBlockText: '', mapLabels: [], charCount: 0 };
+          active.textInfo.mapLabels = [...(active.textInfo.mapLabels || []), ...extraOcr.mapLabels];
         }
-      }
-    } catch {}
-  }
+      } catch {}
+    }
 
-  return null;
+    if (!overlaySearchAborted && (active.textInfo?.mapLabels?.length || 0) >= 2) {
+      onProgress?.('Forsøg 5/5: Krydstjekker vejkryds og stednavne på planen (Helmert RANSAC)...');
+      await yieldToBrowser();
+      try {
+        const searchRadiusM = expectedMercW ? Math.max(8000, Math.round(expectedMercW * 0.7)) : 14000;
+        const matched = await findAnchorPairsFromPdfLabels(active.textInfo.mapLabels, center, {
+          municipality: resolved?.municipality || '',
+          postcode: resolved?.postcode || '',
+          searchRadiusM,
+        });
+        const autoTf = selectBestAutoTransform(matched, {
+          aspect: pageAspect,
+          minMercW,
+          maxMercW,
+          mustContainLatLon: center,
+        });
+        if (autoTf) {
+          const distFrom0 = Math.min(autoTf.rotationDeg, 360 - autoTf.rotationDeg);
+          const rmsOk = !Number.isFinite(autoTf.rmsErrorM) || autoTf.rmsErrorM <= Math.max(220, autoTf.scaleMPerUnit * 0.13);
+          const isStrictlyVerified =
+            (autoTf.verifiedInliers >= 1 && rmsOk) ||
+            (autoTf.isPlacePair && distFrom0 <= 12);
+          if (isStrictlyVerified) {
+            const rmsTxt = autoTf.inlierCount >= 3 && Number.isFinite(autoTf.rmsErrorM) ? ` · ±${autoTf.rmsErrorM} m` : '';
+            return {
+              transform: autoTf,
+              label: `Verificeret kortmatch (${autoTf.matchedPair.join(' + ')}${rmsTxt})`,
+              kind: 'labels',
+              confidence: autoTf.verifiedInliers >= 1 ? 'high' : 'medium',
+              autoTf,
+            };
+          }
+        }
+      } catch {}
+    }
+
+    return null;
+  } finally {
+    setOverlaySearchingUI(false);
+  }
 }
 
 async function runAutoOverlayAlignment() {
