@@ -450,6 +450,7 @@ centerMarker.on('dragend', () => {
 const closureLayerGroup = L.layerGroup().addTo(map);
 const detourLayerGroup = L.layerGroup().addTo(map);
 const routesLayerGroup = L.layerGroup().addTo(map);
+const routeHighlightLayerGroup = L.layerGroup().addTo(map);
 const stopsLayerGroup = L.layerGroup().addTo(map);
 
 function setCenter(lat, lon, zoom = null) {
@@ -2489,14 +2490,20 @@ $('dawa-search-input')?.addEventListener('input', (e) => {
 });
 $('btn-dawa-search')?.addEventListener('click', () => runDawaSearchAutocomplete($('dawa-search-input')?.value || ''));
 
-// --- Bus Route Check (Ruteplan HAFAS — shared-routes.js) ---
+// --- Bus Route Check (Ruteplan HAFAS — shared-routes.js, same setup & UI as vejarb2) ---
 async function checkBusRoutes() {
+  setDrawMode('pan');
   const btn = $('btn-check-routes');
-  if (btn) btn.disabled = true;
+  const origLabel = btn?.textContent || '🔍 Tjek busruter mod Ruteplan';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Tjekker busruter mod Ruteplan...';
+  }
   routesLayerGroup.clearLayers();
+  routeHighlightLayerGroup.clearLayers();
   stopsLayerGroup.clearLayers();
 
-  const radius = Number($('radius-select')?.value || 2500);
+  const baseRadius = Number($('radius-select')?.value || 2500);
   let centerLat = state.lat;
   let centerLon = state.lon;
   if (state.closurePts.length >= 2) {
@@ -2506,8 +2513,28 @@ async function checkBusRoutes() {
     centerLon = c.lng;
   }
 
-  setStatus('Henter busruter og afgange for 7 dage fra Ruteplan...');
+  // Automatically expand radius for long road closures (same as vejarb2, up to 7 km)
+  let halfSpanM = 0;
+  const centerLl = L.latLng(centerLat, centerLon);
+  const allSegs = [state.closurePts, ...(state.extraClosureSegments || [])].filter((s) => Array.isArray(s) && s.length >= 2);
+  for (const seg of allSegs) {
+    for (const pt of seg) {
+      const d = centerLl.distanceTo(L.latLng(pt[0], pt[1]));
+      if (d > halfSpanM) halfSpanM = d;
+    }
+  }
+  const effectiveRadius = Math.min(7000, Math.max(baseRadius, Math.ceil(halfSpanM + 800)));
+
+  setStatus('Henter stoppesteder, rutevarianter (inkl. skolebusser) og geometri fra Ruteplan...');
   try {
+    const payload = {
+      lat: centerLat,
+      lon: centerLon,
+      radius: effectiveRadius,
+      closedSegment: state.closurePts,
+      extraClosedSegments: state.extraClosureSegments,
+      detourSegments: state.detourPts.length >= 2 ? [state.detourPts] : [],
+    };
     let data = null;
     // Use local server proxy when running on localhost, else direct browser call (GitHub Pages)
     if (location.hostname === '127.0.0.1' || location.hostname === 'localhost') {
@@ -2515,172 +2542,274 @@ async function checkBusRoutes() {
         const resp = await fetch('/api/check-routes', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            lat: centerLat,
-            lon: centerLon,
-            radius,
-            closedSegment: state.closurePts,
-            extraClosedSegments: state.extraClosureSegments,
-            detourSegments: state.detourPts.length >= 2 ? [state.detourPts] : [],
-          }),
+          body: JSON.stringify(payload),
         });
         if (resp.ok) data = await resp.json();
       } catch {}
     }
     if (!data) {
-      data = await checkRoutesShared({
-        lat: centerLat,
-        lon: centerLon,
-        radius,
-        closedSegment: state.closurePts,
-        extraClosedSegments: state.extraClosureSegments,
-        detourSegments: state.detourPts.length >= 2 ? [state.detourPts] : [],
-      });
+      data = await checkRoutesShared(payload);
     }
 
     state.lastRouteResult = data;
     renderRoutesResult(data);
     setStatus(
-      `Ruteplan-tjek færdig: ${(data.routes || []).filter((r) => r.impact === 'direct').length} direkte berørte, ` +
-        `${(data.routes || []).filter((r) => r.impact === 'indirect').length} omkørsel/indirekte ud af ${(data.routes || []).length} ruter.`
+      `Tjek fuldført: ${(data.stops || []).length} stoppesteder og ${(data.routes || []).length} ruter/varianter analyseret.`
     );
   } catch (err) {
     setStatus(`Kunne ikke hente busruter fra Ruteplan: ${err.message}`, true);
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
   }
 }
 
 function renderRoutesResult(data) {
-  const box = $('routes-results');
-  if (!box) return;
+  stopsLayerGroup.clearLayers();
+  routesLayerGroup.clearLayers();
+  routeHighlightLayerGroup.clearLayers();
+
   const routes = Array.isArray(data?.routes) ? data.routes : [];
   const stops = Array.isArray(data?.stops) ? data.stops : [];
 
-  for (const s of stops.slice(0, 60)) {
+  stops.forEach((s) => {
     L.circleMarker([s.lat, s.lon], {
-      radius: 4.5,
+      radius: 6,
       color: '#1d4ed8',
-      fillColor: '#60a5fa',
-      fillOpacity: 0.92,
-      weight: 1.5,
+      fillColor: '#3b82f6',
+      fillOpacity: 0.9,
+      weight: 2,
     })
-      .bindPopup(`<strong>${escapeHtml(s.name)}</strong>`)
-      .addTo(stopsLayerGroup);
-  }
-
-  const colorByImpact = { direct: '#7c3aed', indirect: '#f59e0b', unaffected: '#16a34a', none: '#16a34a' };
-  const routeLayers = new Map();
-
-  // Draw unaffected first, then indirect, then direct on top so affected routes are always clearly visible
-  const drawOrder = [...routes.map((r, idx) => ({ r, idx }))].sort((a, b) => {
-    const rank = { unaffected: 0, none: 0, indirect: 1, direct: 2 };
-    return (rank[a.r.impact] ?? 0) - (rank[b.r.impact] ?? 0);
+      .addTo(stopsLayerGroup)
+      .bindPopup(`<b>${escapeHtml(s.name)}</b>${Number.isFinite(s.dist) ? `<br/>Afstand: ${escapeHtml(Math.round(s.dist))} m` : ''}`);
   });
 
-  for (const { r, idx } of drawOrder) {
-    const poly = Array.isArray(r.localPoly) ? r.localPoly : Array.isArray(r.polyline) ? r.polyline : [];
+  const colors = { direct: '#9333ea', indirect: '#d97706', unaffected: '#15803d' };
+  const labels = { direct: 'Direkte berørt', indirect: 'Indirekte / nærhed', unaffected: 'Ikke berørt' };
+  const normImpact = (r) => (r.impact === 'direct' || r.impact === 'indirect' ? r.impact : 'unaffected');
+  const formatRoutePopup = (r) => {
+    const imp = normImpact(r);
     const dir = r.dirTxt || r.direction || '';
-    const distM = Number.isFinite(r.minDistClosure) ? r.minDistClosure : r.minDistM;
-    const impactLabel =
-      r.impact === 'direct' ? 'Direkte berørt' : r.impact === 'indirect' ? 'Omkørsel / indirekte' : 'Ikke berørt';
-    const stopsText = Array.isArray(r.contextStops) && r.contextStops.length
-      ? `<br/><span style="font-size:0.82em;opacity:0.85">${escapeHtml(r.contextStops.slice(0, 6).join(' → '))}</span>`
-      : '';
-    if (poly.length >= 2) {
-      const layer = L.polyline(poly, {
-        color: colorByImpact[r.impact] || '#16a34a',
-        weight: r.impact === 'direct' ? 5 : r.impact === 'indirect' ? 4 : 3,
-        opacity: r.impact === 'direct' ? 0.92 : r.impact === 'indirect' ? 0.85 : 0.55,
-      })
-        .bindPopup(
-          `<strong>${escapeHtml(r.lineName)}</strong> (${impactLabel})${dir ? `<br/>mod ${escapeHtml(dir)}` : ''}` +
-            `${r.variantLabel ? `<br/><em>${escapeHtml(r.variantLabel)}</em>` : ''}` +
-            `${Number.isFinite(distM) ? `<br/>Afstand til spærring: ${Math.round(distM)} m` : ''}${stopsText}`
-        )
-        .addTo(routesLayerGroup);
-      routeLayers.set(idx, layer);
-    }
-  }
+    const distM = Number.isFinite(r.minDistClosure) ? Math.round(r.minDistClosure) : Number.isFinite(r.minDistM) ? Math.round(r.minDistM) : null;
+    const varTxt = r.variantLabel ? ` (${escapeHtml(r.variantLabel)})` : '';
+    return `<b>${escapeHtml(r.lineName)}</b>${dir ? ` → ${escapeHtml(dir)}` : ''}${varTxt}<br/>Status: ${escapeHtml(labels[imp])}${distM !== null ? ` (${escapeHtml(distM)} m)` : ''}`;
+  };
 
-  if (!routes.length) {
-    box.innerHTML = '<p class="muted">Ingen busruter fundet inden for søgeradius.</p>';
-    box.classList.remove('hidden');
-    return;
-  }
+  const routeLayers = [];
+  const quickChips = [];
+  let selectedRoute = null;
 
-  const indexed = routes.map((r, idx) => ({ r, idx }));
-  const groups = [
-    { key: 'direct', title: '🟣 Direkte berørte ruter', list: indexed.filter((x) => x.r.impact === 'direct') },
-    { key: 'indirect', title: '🟠 Omkørsel / indirekte', list: indexed.filter((x) => x.r.impact === 'indirect') },
-    {
-      key: 'none',
-      title: '🟢 Ikke berørte ruter',
-      list: indexed.filter((x) => x.r.impact !== 'direct' && x.r.impact !== 'indirect'),
-    },
-  ];
+  function applyRouteHighlight(targetRoute) {
+    routeHighlightLayerGroup.clearLayers();
+    selectedRoute = selectedRoute === targetRoute ? null : targetRoute;
 
-  box.innerHTML = groups
-    .filter((g) => g.list.length)
-    .map(
-      (g) => `
-      <div class="route-group-title">${g.title} (${g.list.length})</div>
-      ${g.list
-        .map(({ r, idx }) => {
-          const dir = r.dirTxt || r.direction || '';
-          const distM = Number.isFinite(r.minDistClosure) ? r.minDistClosure : r.minDistM;
-          return `
-        <div class="route-item impact-${g.key}" data-route-idx="${idx}">
-          <div>
-            <strong>${escapeHtml(r.lineName)}</strong>${r.variantLabel ? ` <span class="muted">(${escapeHtml(r.variantLabel)})</span>` : ''}
-            <div class="muted">${dir ? `mod ${escapeHtml(dir)}` : ''}</div>
-          </div>
-          <span class="muted">${Number.isFinite(distM) ? `${Math.round(distM)} m` : ''}</span>
-        </div>`;
-        })
-        .join('')}
-    `
-    )
-    .join('');
+    quickChips.forEach(({ chip, impact, lineName }) => {
+      const isChipSel = Boolean(
+        selectedRoute && normImpact(selectedRoute) === impact && selectedRoute.lineName === lineName
+      );
+      chip.classList.toggle('selected', isChipSel);
+    });
 
-  box.querySelectorAll('[data-route-idx]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const idx = Number(el.getAttribute('data-route-idx'));
-      const layer = routeLayers.get(idx);
-      if (layer) {
-        // Highlight selected route without zooming out away from the closure area
-        routeLayers.forEach((otherLayer, otherIdx) => {
-          const other = routes[otherIdx];
-          const baseWeight = other?.impact === 'direct' ? 5 : other?.impact === 'indirect' ? 4 : 3;
-          const baseOpacity = other?.impact === 'direct' ? 0.92 : other?.impact === 'indirect' ? 0.85 : 0.55;
-          otherLayer.setStyle({
-            weight: otherIdx === idx ? baseWeight + 2.5 : baseWeight,
-            opacity: otherIdx === idx ? 1 : baseOpacity * 0.65,
-          });
+    routeLayers.forEach((entry) => {
+      const imp = normImpact(entry.route);
+      const isSel = selectedRoute === entry.route;
+      if (entry.item) entry.item.classList.toggle('selected', isSel);
+      if (!selectedRoute) {
+        entry.poly.setStyle({
+          weight: imp === 'direct' ? 5 : 3,
+          opacity: imp === 'unaffected' ? 0.45 : 0.85,
         });
-        layer.bringToFront();
-        // Open popup at the route point closest to the current map view / closure so the map never jumps away
-        const ref = state.closurePts.length
-          ? L.latLng(state.closurePts[Math.floor(state.closurePts.length / 2)])
-          : map.getCenter();
-        const latlngs = layer.getLatLngs().flat();
-        let bestLl = null;
+      } else if (isSel) {
+        entry.poly.setStyle({ weight: 7, opacity: 1 });
+        L.polyline(entry.pts, {
+          color: '#111827',
+          weight: 13,
+          opacity: 0.55,
+          interactive: false,
+        }).addTo(routeHighlightLayerGroup);
+        L.polyline(entry.pts, {
+          color: '#ffffff',
+          weight: 10,
+          opacity: 0.95,
+          interactive: false,
+        }).addTo(routeHighlightLayerGroup);
+        const topPoly = L.polyline(entry.pts, {
+          color: colors[imp],
+          weight: 6.5,
+          opacity: 1,
+        })
+          .addTo(routeHighlightLayerGroup)
+          .bindPopup(formatRoutePopup(entry.route), { autoPan: false });
+        topPoly.on('click', () => applyRouteHighlight(entry.route));
+        const viewCenter = map.getCenter();
+        let popupLatLng = entry.pts[0];
         let bestD = Infinity;
-        for (const ll of latlngs) {
-          const d = ref.distanceTo(ll);
+        for (const p of entry.pts) {
+          const d = viewCenter.distanceTo(L.latLng(p[0], p[1]));
           if (d < bestD) {
             bestD = d;
-            bestLl = ll;
+            popupLatLng = p;
           }
         }
-        if (bestLl) layer.openPopup(bestLl);
-        else layer.openPopup();
+        topPoly.openPopup(popupLatLng);
+      } else {
+        entry.poly.setStyle({ weight: 2.5, opacity: 0.18 });
       }
     });
+  }
+
+  // Draw unaffected first so direct routes appear on top
+  [...routes].reverse().forEach((r) => {
+    const pts = Array.isArray(r.localPoly) ? r.localPoly : Array.isArray(r.polyline) ? r.polyline : [];
+    const imp = normImpact(r);
+    if (pts.length > 1) {
+      const poly = L.polyline(pts, {
+        color: colors[imp],
+        weight: imp === 'direct' ? 5 : 3,
+        opacity: imp === 'unaffected' ? 0.45 : 0.85,
+      })
+        .addTo(routesLayerGroup)
+        .bindPopup(formatRoutePopup(r), { autoPan: false });
+      poly.on('click', () => applyRouteHighlight(r));
+      routeLayers.push({ route: r, pts, poly, item: null });
+    }
   });
 
-  box.classList.remove('hidden');
+  const counts = { direct: 0, indirect: 0, unaffected: 0 };
+  const uniqueLines = { direct: new Set(), indirect: new Set(), unaffected: new Set() };
+  routes.forEach((r) => {
+    const imp = normImpact(r);
+    counts[imp]++;
+    if (r.lineName) uniqueLines[imp].add(r.lineName);
+  });
+
+  const summaryEl = $('results-summary');
+  if (summaryEl) {
+    summaryEl.innerHTML = '';
+    const categories = [
+      { key: 'direct', title: 'Direkte berørt' },
+      { key: 'indirect', title: 'Indirekte / nær' },
+      { key: 'unaffected', title: 'Ikke berørt' },
+    ];
+    categories.forEach(({ key, title }) => {
+      const col = document.createElement('div');
+      col.className = 'summary-col';
+
+      const pill = document.createElement('div');
+      pill.className = `summary-pill ${key}`;
+      const num = document.createElement('strong');
+      num.textContent = String(counts[key]);
+      pill.appendChild(num);
+      pill.appendChild(document.createTextNode(title));
+      col.appendChild(pill);
+
+      const colBox = document.createElement('div');
+      colBox.className = `quick-routes-col ${key}`;
+      const sortedLines = [...uniqueLines[key]].sort((a, b) =>
+        a.localeCompare(b, 'da', { numeric: true, sensitivity: 'base' })
+      );
+
+      if (!sortedLines.length) {
+        const empty = document.createElement('span');
+        empty.className = 'quick-route-empty';
+        empty.textContent = '—';
+        colBox.appendChild(empty);
+      } else {
+        sortedLines.forEach((lineName) => {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = `quick-route-chip ${key}`;
+          chip.textContent = lineName;
+          chip.title = `Vis ${lineName} på kortet`;
+          chip.addEventListener('click', () => {
+            const targetRoute = routes.find((r) => normImpact(r) === key && r.lineName === lineName);
+            if (!targetRoute) return;
+            const layerMatch = routeLayers.find((x) => x.route === targetRoute);
+            if (layerMatch) applyRouteHighlight(targetRoute);
+          });
+          quickChips.push({ chip, impact: key, lineName });
+          colBox.appendChild(chip);
+        });
+      }
+
+      col.appendChild(colBox);
+      summaryEl.appendChild(col);
+    });
+  }
+
+  const list = $('results-list');
+  if (list) {
+    list.innerHTML = '';
+    if (!routes.length) {
+      list.innerHTML = '<p class="muted">Ingen faste busruter fundet inden for søgeradius.</p>';
+    }
+    routes.forEach((r) => {
+      const imp = normImpact(r);
+      const dir = r.dirTxt || r.direction || '';
+      const distM = Number.isFinite(r.minDistClosure) ? Math.round(r.minDistClosure) : Number.isFinite(r.minDistM) ? Math.round(r.minDistM) : null;
+      const item = document.createElement('div');
+      item.className = `route-item ${imp}`;
+      const variantBadge = r.variantLabel
+        ? `<span class="route-variant-tag">${escapeHtml(r.variantLabel)}</span>`
+        : '';
+      const stopsHtml = Array.isArray(r.contextStops) && r.contextStops.length
+        ? `<div class="route-stops">${escapeHtml(r.contextStops.join(' → '))}</div>`
+        : '';
+
+      item.innerHTML = `
+        <div class="route-top">
+          <span class="route-name">${escapeHtml(r.lineName)}${dir ? ` → ${escapeHtml(dir)}` : ''}${variantBadge}</span>
+          <span class="badge ${imp}">${escapeHtml(labels[imp])}${distM !== null ? ` (${escapeHtml(distM)} m)` : ''}</span>
+        </div>
+        ${stopsHtml}
+      `;
+      const match = routeLayers.find((x) => x.route === r);
+      if (match) match.item = item;
+      item.addEventListener('click', () => {
+        if (match) applyRouteHighlight(r);
+      });
+      list.appendChild(item);
+    });
+  }
+
+  const resultsCard = $('results-card');
+  if (resultsCard) {
+    resultsCard.classList.remove('hidden');
+    requestAnimationFrame(() => {
+      resultsCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
 }
+
+$('btn-copy-report')?.addEventListener('click', async () => {
+  if (!state.lastRouteResult) return;
+  const labels = { direct: 'DIREKTE BERØRT', indirect: 'INDIREKTE / NÆR', unaffected: 'IKKE BERØRT' };
+  const extraInfo = $('extra-info-input')?.value.trim() || '';
+  const streetInfo = state.lastResolved?.primaryStreet
+    ? `${state.lastResolved.primaryStreet}${state.lastResolved.city ? `, ${state.lastResolved.city}` : ''}`
+    : '';
+  const lines = [
+    `Vejarbejde rutetjek (${state.lat.toFixed(6)}, ${state.lon.toFixed(6)})`,
+    streetInfo ? `Spærring: ${streetInfo}` : '',
+    extraInfo ? `Yderligere info: ${extraInfo}` : '',
+    '',
+    ...(state.lastRouteResult.routes || []).map((r) => {
+      const imp = r.impact === 'direct' || r.impact === 'indirect' ? r.impact : 'unaffected';
+      const dir = r.dirTxt || r.direction || '';
+      const distM = Number.isFinite(r.minDistClosure) ? Math.round(r.minDistClosure) : Number.isFinite(r.minDistM) ? Math.round(r.minDistM) : '?';
+      const varTxt = r.variantLabel ? ` [${r.variantLabel}]` : '';
+      return `- [${labels[imp]}] ${r.lineName}${dir ? ` → ${dir}` : ''}${varTxt} (afstand: ${distM} m)`;
+    }),
+  ].filter((x) => x !== '');
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    setStatus('Rapport kopieret til udklipsholder.');
+  } catch (err) {
+    setStatus(`Kunne ikke kopiere rapport: ${err.message}`, true);
+  }
+});
 
 // --- Local Case Saving & ZIP Export (IndexedDB + shared-zip.js) ---
 function openCasesDb() {

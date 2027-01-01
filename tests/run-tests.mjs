@@ -655,6 +655,10 @@ await test('index.html har alle 3 kortlag, 2-punkts overlay, 90°-rotation og pr
     'btn-nudge-grow',
     'btn-project-cv',
     'btn-check-routes',
+    'results-card',
+    'results-summary',
+    'results-list',
+    'btn-copy-report',
     'btn-export-zip',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `Mangler element #${id} i index.html`);

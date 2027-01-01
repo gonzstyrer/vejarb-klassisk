@@ -11,7 +11,7 @@
       integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
       crossorigin=""
     />
-    <link rel="stylesheet" href="styles.css?v=20270101l" />
+    <link rel="stylesheet" href="styles.css?v=20270101m" />
   </head>
   <body>
     <header class="topbar">
@@ -228,15 +228,8 @@
           <p class="muted tiny-help" id="draw-help-text">
             Tip: Klik start- og slutpunkt på kortet (eller direkte gennem et aktivt 2-punkts overlay). Træk i de røde prikker for at flytte ender (højreklik for at slette et punkt).
           </p>
-        </div>
 
-        <!-- Step 3: Bus routes check (Ruteplan HAFAS) -->
-        <div class="card">
-          <div class="card-header">
-            <span class="step-badge">3</span>
-            <h2>Tjek berørte busruter (Ruteplan)</h2>
-          </div>
-          <div class="radius-row">
+          <div class="radius-row route-check-sep">
             <label for="radius-select">Søgeradius:</label>
             <select id="radius-select">
               <option value="1500">1,5 km (by)</option>
@@ -244,11 +237,22 @@
               <option value="4000">4,0 km (landevej)</option>
             </select>
           </div>
-          <button id="btn-check-routes" class="btn btn-accent btn-full" type="button">
-            🚌 Tjek berørte busruter (7 dage inkl. skolebusser)
+          <button id="btn-check-routes" class="btn btn-primary btn-full" type="button">
+            🔍 Tjek busruter mod Ruteplan
           </button>
+        </div>
 
-          <div id="routes-results" class="routes-results hidden"></div>
+        <!-- Step 3: Results (same layout & setup as vejarb2) -->
+        <div id="results-card" class="card hidden">
+          <div class="card-header between">
+            <div class="row-gap">
+              <span class="step-badge">3</span>
+              <h2>Resultat af rutetjek</h2>
+            </div>
+            <button id="btn-copy-report" class="btn btn-small btn-secondary" type="button">📋 Kopiér rapport</button>
+          </div>
+          <div id="results-summary" class="results-summary"></div>
+          <div id="results-list" class="results-list"></div>
         </div>
 
         <!-- Save & Export (ZIP + JSON) -->
@@ -340,6 +344,6 @@
       integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
       crossorigin=""
     ></script>
-    <script type="module" src="app.js?v=20270101l"></script>
+    <script type="module" src="app.js?v=20270101m"></script>
   </body>
 </html>
