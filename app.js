@@ -1146,57 +1146,92 @@ function activatePlanOverlay(
   { autoProjectCv = false, requireSnap = false, fitToBounds = true } = {}
 ) {
   const active = state.plans[state.activePlanIdx];
-  if (!active || !transform) return;
+  if (!active || !transform) return Promise.resolve(false);
   removePlanOverlay();
 
-  const img = new Image();
-  img.onload = async () => {
-    state.overlayTransform = transform;
-    state.overlaySourceLabel = sourceLabel;
-    active.overlayTransform = transform;
-    state.overlayLayer = createRotatedPlanLeafletLayer(L, img, transform, { opacity: state.overlayOpacity }).addTo(map);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onerror = () => resolve(false);
+    img.onload = async () => {
+      state.overlayTransform = transform;
+      state.overlaySourceLabel = sourceLabel;
+      active.overlayTransform = transform;
+      state.overlayLayer = createRotatedPlanLeafletLayer(L, img, transform, { opacity: state.overlayOpacity }).addTo(map);
 
-    if (fitToBounds) {
-      const corners = getPlanCornerLatLons(transform, 1, 1);
-      if (corners) {
-        map.fitBounds([
-          [corners.topLeft.lat, corners.topLeft.lon],
-          [corners.topRight.lat, corners.topRight.lon],
-          [corners.bottomRight.lat, corners.bottomRight.lon],
-          [corners.bottomLeft.lat, corners.bottomLeft.lon],
-        ], { padding: [30, 30] });
+      if (fitToBounds) {
+        const corners = getPlanCornerLatLons(transform, 1, 1);
+        if (corners) {
+          map.fitBounds([
+            [corners.topLeft.lat, corners.topLeft.lon],
+            [corners.topRight.lat, corners.topRight.lon],
+            [corners.bottomRight.lat, corners.bottomRight.lon],
+            [corners.bottomLeft.lat, corners.bottomLeft.lon],
+          ], { padding: [30, 30] });
+        }
       }
-    }
 
-    const controls = $('overlay-controls');
-    const meta = $('overlay-meta');
-    const projBtn = $('btn-project-cv');
-    controls?.classList.remove('hidden');
-    if (meta) {
-      meta.textContent = `${sourceLabel} · rotation ${transform.rotationDeg}°`;
-    }
-    const hasCv = Boolean(
-      active.cvResult?.redSegments?.length ||
-        active.cvResult?.o45Candidates?.length >= 2 ||
-        (active.cvResult?.o45Candidates?.length === 1 && (active.cvResult?.yellowSigns?.length || 0) >= 3)
-    );
-    projBtn?.classList.toggle('hidden', !hasCv);
+      const controls = $('overlay-controls');
+      const meta = $('overlay-meta');
+      const projBtn = $('btn-project-cv');
+      controls?.classList.remove('hidden');
+      if (meta) {
+        meta.textContent = `${sourceLabel} · rotation ${transform.rotationDeg}°`;
+      }
 
-    // Ensure drawing mode is ready right away for click-through drawing on the overlay
-    setDrawMode('closure');
+      // Preview what closure feature can actually be projected through this overlay (so user never clicks blindly)
+      const cv = active.cvResult;
+      const anchorCenter = state.lastResolved?.center || active.geoPdf?.center || null;
+      const previewProj = cv
+        ? projectClosureThroughTransform(
+            transform,
+            {
+              redVectors: cv.vectorRedCount > 0 ? cv.redSegments.filter((s) => s.source === 'pdf-red-vector') : [],
+              redSegments: cv.redSegments || [],
+              o45Candidates: cv.o45Candidates || [],
+              yellowSigns: cv.yellowSigns || [],
+            },
+            { anchorCenter }
+          )
+        : null;
+      const hasProjectableCv = Boolean(previewProj?.center);
+      if (projBtn) {
+        projBtn.classList.toggle('hidden', !hasProjectableCv);
+        if (hasProjectableCv) {
+          if (previewProj.source === 'o45-barriers') {
+            projBtn.textContent = `✨ Overfør spærring mellem ${previewProj.o45Points?.length || 2} O45-bomme`;
+          } else if (previewProj.source === 'o45-barrier') {
+            projBtn.textContent = '✨ Centrér på fundet O45-spærring';
+          } else {
+            projBtn.textContent = `✨ Overfør fundet rød spærringslinje (${previewProj.segments?.length || 1})`;
+          }
+        }
+      }
 
-    if (autoProjectCv && hasCv && (state.closureSegments.length === 0 || requireSnap)) {
-      await projectDetectedCvToMap({ requireSnap });
-      return;
-    }
+      // Ensure drawing mode is ready right away for click-through drawing on the overlay
+      setDrawMode('closure');
 
-    setStatus(
-      hasCv
-        ? `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik "Overfør fundne røde linjer til vejen" eller klik direkte oven på overlayet.`
-        : `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik nu direkte oven på overlayet for at tegne start- og slutpunkt langs den spærrede vej.`
-    );
-  };
-  img.src = active.previewDataUrl;
+      if (autoProjectCv && hasProjectableCv) {
+        const applied = await projectDetectedCvToMap({ requireSnap });
+        if (applied && meta) {
+          const kindTxt =
+            previewProj.source === 'o45-barriers'
+              ? 'spærring sat mellem O45-bomme'
+              : 'spærring overført automatisk';
+          meta.textContent = `${sourceLabel} · rotation ${transform.rotationDeg}° · ${kindTxt}`;
+        }
+        resolve(Boolean(applied));
+        return;
+      }
+
+      setStatus(
+        hasProjectableCv
+          ? `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Eksakt tekst-spærring beholdt — brug knappen i overlay-boksen hvis du vil skifte til planens ${previewProj.source === 'o45-barriers' ? 'O45-bomme' : 'røde linje'}.`
+          : `Skilteplan lagt oven på kortet (${sourceLabel}, rotation ${transform.rotationDeg}°). Klik direkte oven på overlayet for at tegne start- og slutpunkt langs den spærrede vej.`
+      );
+      resolve(false);
+    };
+    img.src = active.previewDataUrl;
+  });
 }
 
 function removePlanOverlay() {
@@ -1326,7 +1361,7 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
 
   if (!projectedSegs.length) {
     setStatus('Ingen røde linjer eller O45-par kunne projiceres — klik direkte oven på overlayet i stedet.', true);
-    return;
+    return false;
   }
 
   setClosureSegmentsFromPolylines(projectedSegs);
@@ -1334,7 +1369,12 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
   if (mid) setCenter(mid[0], mid[1]);
   redrawUserLines();
   const lenM = Math.round(polyLengthM(state.closurePts, state.closurePts[0][0]));
-  setStatus(`Overførte ${projectedSegs.length} spærret strækning(er) (${lenM} m) fra skilteplanen og snappede til vejnettet — træk i de røde prikker for at finjustere.`);
+  const srcDesc =
+    proj?.source === 'o45-barriers'
+      ? 'mellem de 2 fundne O45-spærrebomme'
+      : 'fra skilteplanens røde spærringslinje';
+  setStatus(`Spærring placeret automatisk ${srcDesc} (${lenM} m, snappet til vejnettet) — træk i de røde prikker for at finjustere.`);
+  return true;
 }
 
 // --- 100 % AI-free Automatic Image-to-Basemap Overlay Alignment ---
@@ -2153,7 +2193,7 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
             state.closureSegments.length === 0 ||
             (!hasExactTextClosure && ov.confidence === 'high') ||
             (isImplicitCross && ov.confidence === 'high');
-          activatePlanOverlay(ov.transform, ov.label, {
+          await activatePlanOverlay(ov.transform, ov.label, {
             autoProjectCv: shouldAutoProject,
             requireSnap: isImplicitCross && state.closureSegments.length > 0,
           });
