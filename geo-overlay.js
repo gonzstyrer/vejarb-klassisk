@@ -540,14 +540,14 @@ export function projectClosureThroughTransform(
   }
 
   if (geoO45.length >= 2) {
-    // Prefer a pair of O45 barriers that are reasonably close (18..1500 m) and weighted by merged stripe count
+    // Prefer a pair of O45 barriers spanning the work zone (18..5000 m) and weighted by merged stripe count
     let bestPair = null;
     let bestScore = -1;
     for (let i = 0; i < geoO45.length; i++) {
       for (let j = i + 1; j < geoO45.length; j++) {
         const d = haversineMeters(geoO45[i], geoO45[j]);
-        if (d >= 18 && d <= 2000) {
-          const sc = (geoO45[i].weight + geoO45[j].weight) * 500 + Math.min(d, 600);
+        if (d >= 18 && d <= 5000) {
+          const sc = (geoO45[i].weight + geoO45[j].weight) * 500 + Math.min(d, 2500);
           if (sc > bestScore) {
             bestScore = sc;
             bestPair = [geoO45[i], geoO45[j]];

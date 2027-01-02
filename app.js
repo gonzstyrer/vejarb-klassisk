@@ -29,11 +29,11 @@ import {
   createRotatedPlanLeafletLayer,
   estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
-} from './geo-overlay.js?v=20270101k';
+} from './geo-overlay.js?v=20270102a';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
-} from './cv-detect.js?v=20270101k';
+} from './cv-detect.js?v=20270102a';
 import {
   polyLengthM,
   trimOsrmRouteToPreferredRoad,
@@ -1358,11 +1358,16 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
     const fallbackLimitM = Math.max(75, Math.min(420, Math.round(scaleM * 0.045)));
     const queryRadiusM = Math.max(120, fallbackLimitM + 60);
 
-    if (preferredRoad && proj.o45Points.length >= 2 && $('chk-snap-road')?.checked) {
+    const o45RoadCands = [
+      ...preferredRoad.split(/\s*[/,&]\s*/).map((s) => s.trim()).filter(Boolean),
+      ...(state.lastParsed?.streetCandidates || []),
+    ].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
+
+    if (o45RoadCands.length && proj.o45Points.length >= 2 && $('chk-snap-road')?.checked) {
       const snappedAll = [];
-      for (const pt of proj.o45Points.slice(0, 6)) {
+      for (const pt of proj.o45Points.slice(0, 8)) {
         try {
-          const sn = await snapCoordToNamedRoadOsm(pt, [preferredRoad], queryRadiusM, { maxSnapM: fallbackLimitM });
+          const sn = await snapCoordToNamedRoadOsm(pt, o45RoadCands, queryRadiusM, { maxSnapM: fallbackLimitM });
           if (sn && sn.distFromCoordM <= fallbackLimitM) {
             snappedAll.push({ lat: sn.lat, lon: sn.lon, dist: sn.distFromCoordM, weight: pt.weight || 1 });
           }
@@ -1371,7 +1376,7 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
       const strictOnRoad = snappedAll.filter((p) => p.dist <= strictLimitM);
       const onRoad = strictOnRoad.length >= 2 ? strictOnRoad : snappedAll;
       if (onRoad.length >= 2) {
-        // Pick the two road-snapped O45 barriers spanning the work zone (18..1500 m apart)
+        // Pick the two road-snapped O45 barriers spanning the work zone (18..5000 m apart)
         let bestPairPts = null;
         let bestSpan = 0;
         for (let i = 0; i < onRoad.length; i++) {
@@ -1379,7 +1384,7 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
             const dLat = (onRoad[j].lat - onRoad[i].lat) * 111320;
             const dLon = (onRoad[j].lon - onRoad[i].lon) * 111320 * Math.cos((onRoad[i].lat * Math.PI) / 180);
             const d = Math.hypot(dLat, dLon);
-            if (d >= 18 && d <= 1500 && d > bestSpan) {
+            if (d >= 18 && d <= 5000 && d > bestSpan) {
               bestSpan = d;
               bestPairPts = [
                 [onRoad[i].lat, onRoad[i].lon],
@@ -1391,8 +1396,9 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
         if (bestPairPts) o45Pair = bestPairPts;
       }
     }
+    // Pass empty preferredRoad so OSRM routes the entire closure across road name changes (e.g. Ny Hadsundvej -> Valsgaardvej)
     const routed = $('chk-snap-road')?.checked
-      ? await snapPointsToRoadOsrm(o45Pair, preferredRoad)
+      ? await snapPointsToRoadOsrm(o45Pair, '')
       : o45Pair;
     if (routed?.length >= 2) {
       projectedSegs.push(routed);

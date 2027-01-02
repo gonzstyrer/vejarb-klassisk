@@ -364,29 +364,120 @@ function traceO45CalloutTip(data, width, height, box) {
   return bestTip;
 }
 
-  // Merge nearby O45 stripe pieces (an O45 barrier has 3-6 red stripes separated by white stripes!)
-  const mergedO45 = [];
-  const used = new Uint8Array(o45Candidates.length);
-  for (let i = 0; i < o45Candidates.length; i++) {
-    if (used[i]) continue;
-    used[i] = 1;
-    const cluster = [o45Candidates[i]];
-    for (let j = i + 1; j < o45Candidates.length; j++) {
-      if (used[j]) continue;
-      const d = Math.hypot((o45Candidates[j].nx - o45Candidates[i].nx) * width, (o45Candidates[j].ny - o45Candidates[i].ny) * height);
-      if (d <= 36) {
-        used[j] = 1;
-        cluster.push(o45Candidates[j]);
+  // Dedicated high-resolution O45 barrier detector (runs WITHOUT 1-px bridging and at up to 2400 px resolution
+  // so small/tilted red-white striped O45 barriers on 1:10.000-1:25.000 overview maps never melt together or vanish!)
+  const o45Stride = Math.max(1, Math.floor(Math.max(width, height) / 2400));
+  const ow = Math.max(1, Math.floor(width / o45Stride));
+  const oh = Math.max(1, Math.floor(height / o45Stride));
+  const o45RedMask = new Uint8Array(ow * oh);
+  const o45LightMask = new Uint8Array(ow * oh);
+  const obx = Math.floor(ow * ignoreBorderFrac);
+  const oby = Math.floor(oh * ignoreBorderFrac);
+
+  for (let gy = oby; gy < oh - oby; gy++) {
+    const sy = gy * o45Stride;
+    for (let gx = obx; gx < ow - obx; gx++) {
+      const sx = gx * o45Stride;
+      const off = (sy * width + sx) * 4;
+      const r = data[off];
+      const g = data[off + 1];
+      const b = data[off + 2];
+      const idx = gy * ow + gx;
+      if (isClosureRedRgb(r, g, b)) {
+        o45RedMask[idx] = 1;
+      } else if (0.299 * r + 0.587 * g + 0.114 * b >= 208) {
+        // White or light road/yellow-highway background bordering O45 stripes
+        o45LightMask[idx] = 1;
       }
     }
-    if (cluster.length >= 2) {
+  }
+
+  const o45Visited = new Uint8Array(ow * oh);
+  const o45Queue = new Int32Array(ow * oh);
+  const o45Stripes = [];
+  for (let gy = oby; gy < oh - oby; gy++) {
+    for (let gx = obx; gx < ow - obx; gx++) {
+      const startIdx = gy * ow + gx;
+      if (!o45RedMask[startIdx] || o45Visited[startIdx]) continue;
+      let head = 0;
+      let tail = 0;
+      o45Queue[tail++] = startIdx;
+      o45Visited[startIdx] = 1;
+      let minX = gx, maxX = gx, minY = gy, maxY = gy;
+      let lightNeighbors = 0;
+      let cnt = 0;
+      while (head < tail) {
+        const cur = o45Queue[head++];
+        const cx = cur % ow;
+        const cy = (cur - cx) / ow;
+        cnt++;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= oh) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= ow) continue;
+            const nIdx = ny * ow + nx;
+            if (o45LightMask[nIdx]) lightNeighbors++;
+            if (o45RedMask[nIdx] && !o45Visited[nIdx]) {
+              o45Visited[nIdx] = 1;
+              o45Queue[tail++] = nIdx;
+            }
+          }
+        }
+      }
+      const spanX = maxX - minX;
+      const spanY = maxY - minY;
+      const diagSpan = Math.hypot(spanX, spanY) * o45Stride;
+      const areaPx = cnt * o45Stride * o45Stride;
+      const lightRatio = lightNeighbors / Math.max(1, cnt);
+      // Individual O45 red stripe: compact (5..900 px area, 3..55 px span), bordered by white/light pixels
+      if (areaPx >= 5 && areaPx <= 900 && diagSpan >= 3 && diagSpan <= 55 && lightRatio >= 0.35) {
+        o45Stripes.push({
+          nx: Number((((minX + maxX) * 0.5) / ow).toFixed(5)),
+          ny: Number((((minY + maxY) * 0.5) / oh).toFixed(5)),
+          spanPx: Math.round(diagSpan),
+          areaPx,
+        });
+      }
+    }
+  }
+
+  // Merge nearby O45 stripe pieces (an O45 barrier has 2-6 red stripes separated by white stripes!)
+  const mergedO45 = [];
+  const used = new Uint8Array(o45Stripes.length);
+  for (let i = 0; i < o45Stripes.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const cluster = [o45Stripes[i]];
+    // Iteratively grow cluster so a 4-5 stripe O45 barrier chains cleanly even when tilted
+    for (let k = 0; k < cluster.length; k++) {
+      const ref = cluster[k];
+      const maxLinkPx = Math.max(22, Math.min(42, (ref.spanPx || 10) * 2.4));
+      for (let j = 0; j < o45Stripes.length; j++) {
+        if (used[j]) continue;
+        const d = Math.hypot((o45Stripes[j].nx - ref.nx) * width, (o45Stripes[j].ny - ref.ny) * height);
+        if (d <= maxLinkPx) {
+          used[j] = 1;
+          cluster.push(o45Stripes[j]);
+        }
+      }
+    }
+    // Require >= 3 stripes for very tiny fragments (< 14 px area), or >= 2 stripes for normal-sized stripes
+    const avgArea = cluster.reduce((s, c) => s + c.areaPx, 0) / cluster.length;
+    if (cluster.length >= 3 || (cluster.length >= 2 && avgArea >= 16)) {
       const avgX = cluster.reduce((s, c) => s + c.nx, 0) / cluster.length;
       const avgY = cluster.reduce((s, c) => s + c.ny, 0) / cluster.length;
       let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
       for (const c of cluster) {
         const px = c.nx * width;
         const py = c.ny * height;
-        const r = Math.max(8, (c.spanPx || 12) * 0.5);
+        const r = Math.max(6, (c.spanPx || 10) * 0.5);
         if (px - r < bMinX) bMinX = px - r;
         if (px + r > bMaxX) bMaxX = px + r;
         if (py - r < bMinY) bMinY = py - r;
@@ -402,6 +493,30 @@ function traceO45CalloutTip(data, width, height, box) {
       });
     }
   }
+
+  // Filter out thin straight red callout arrows originating from large yellow/white info boxes (e.g. Colas/Ndr Truevej/Valsgård)
+  const filteredRedSegments = redSegments.filter((seg) => {
+    if (!seg.points || seg.points.length !== 2) return true;
+    const thickness = seg.pixelCount / Math.max(1, seg.spanPx);
+    if (thickness > 5.5) return true; // Thick painted road closure stroke — keep!
+    // Check if either endpoint sits inside/adjacent to a large yellow info box or is a thin straight dashed-arrow fragment
+    const [p0, p1] = seg.points;
+    const nearYellowBox = (nx, ny) => {
+      const cx = Math.round(nx * gw);
+      const cy = Math.round(ny * gh);
+      let yHits = 0;
+      for (let dy = -12; dy <= 12; dy += 2) {
+        for (let dx = -12; dx <= 12; dx += 2) {
+          const xx = cx + dx;
+          const yy = cy + dy;
+          if (xx >= 0 && xx < gw && yy >= 0 && yy < gh && yellowMask[yy * gw + xx]) yHits++;
+        }
+      }
+      return yHits >= 28;
+    };
+    if (nearYellowBox(p0[0], p0[1]) || nearYellowBox(p1[0], p1[1])) return false;
+    return true;
+  });
 
   // Detect yellow detour signs / arrows (O41/F14 yellow plaques with dark/black border)
   const yellowVisited = new Uint8Array(gw * gh);
@@ -460,11 +575,11 @@ function traceO45CalloutTip(data, width, height, box) {
     }
   }
 
-  // Sort red segments by length/importance (longest first)
-  redSegments.sort((a, b) => b.spanPx - a.spanPx);
+  // Sort filtered red segments by length/importance (longest first)
+  filteredRedSegments.sort((a, b) => b.spanPx - a.spanPx);
 
   return {
-    redSegments: redSegments.slice(0, 12),
+    redSegments: filteredRedSegments.slice(0, 12),
     o45Candidates: mergedO45.slice(0, 16),
     yellowSigns: yellowSigns.slice(0, 16),
     yellowPixelRatio: Number((yellowCount / Math.max(1, gw * gh)).toFixed(4)),

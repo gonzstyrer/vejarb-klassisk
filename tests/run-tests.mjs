@@ -906,6 +906,51 @@ await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gul
   });
   assert.equal(calloutProj?.source, 'o45-barriers');
   assert.ok(calloutProj?.o45Points?.every((p) => Math.abs(p.ny - 0.84) < 1e-4), 'Skal projicere calloutTip-spidsen i stedet for O45-ikonets centrum');
+
+  // High-res O45 detector finds small O45 barriers on yellow highways & filters thin red callout arrows from yellow info boxes
+  const cw = 800, ch = 400;
+  const img = new Uint8ClampedArray(cw * ch * 4).fill(245);
+  for (let i = 3; i < img.length; i += 4) img[i] = 255;
+  const setPx = (x, y, r, g, b) => {
+    if (x < 0 || x >= cw || y < 0 || y >= ch) return;
+    const p = (y * cw + x) * 4;
+    img[p] = r; img[p + 1] = g; img[p + 2] = b; img[p + 3] = 255;
+  };
+  // Draw a large yellow info box on the left + a thin red callout arrow starting from its border
+  for (let y = 100; y < 220; y++) {
+    for (let x = 60; x < 180; x++) setPx(x, y, 245, 215, 65);
+  }
+  for (let t = 0; t <= 160; t++) {
+    setPx(178 + t, 160 + Math.round(t * 0.2), 235, 35, 35);
+    setPx(178 + t, 161 + Math.round(t * 0.2), 235, 35, 35);
+  }
+  // Draw a small 3-stripe O45 barrier sitting on a yellow highway (stripes 5x3 px separated by 3 px white gaps)
+  for (let y = 260; y < 290; y++) {
+    for (let x = 420; x < 520; x++) setPx(x, y, 248, 226, 120);
+  }
+  for (let s = 0; s < 3; s++) {
+    const sy = 265 + s * 7;
+    for (let dy = 0; dy < 4; dy++) {
+      for (let dx = 0; dx < 8; dx++) setPx(460 + dx, sy + dy, 232, 30, 30);
+    }
+    for (let dy = 4; dy < 7; dy++) {
+      for (let dx = 0; dx < 8; dx++) setPx(460 + dx, sy + dy, 255, 255, 255);
+    }
+  }
+  const cvRes = detectClosureFeaturesFromImageData({ width: cw, height: ch, data: img });
+  assert.ok(cvRes.o45Candidates.length >= 1, 'Skal finde lille O45-bom på gul landevej i høj opløsning');
+  assert.equal(cvRes.redSegments.length, 0, 'Tynd rød henvisningspil fra gul infoboks skal filtreres fra');
+
+  // Long rural O45 pair (~2.2 km apart, <= 5000 m) projects cleanly as o45-barriers
+  const tfRural = computeHelmertTransform({ x: 0, y: 0 }, { x: 1, y: 1 }, { lat: 56.71, lon: 9.75 }, { lat: 56.63, lon: 9.95 }, { aspect: 2.0 });
+  const ruralO45 = projectClosureThroughTransform(tfRural, {
+    o45Candidates: [
+      { nx: 0.34, ny: 0.81 },
+      { nx: 0.43, ny: 0.68 },
+    ],
+  });
+  assert.equal(ruralO45?.source, 'o45-barriers', 'Skal forbinde O45-bomme på 2-5 km landevejsstrækninger');
+  assert.equal(ruralO45?.segments?.[0]?.length, 2);
 });
 
 console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);
