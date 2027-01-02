@@ -483,7 +483,14 @@ export function projectClosureThroughTransform(
     const g = planToLatLon(tf, tx, ty);
     if (!g) continue;
     if (anchorCenter && haversineMeters(g, anchorCenter) > maxDistFromAnchorM) continue;
-    rawGeoO45.push({ lat: g.lat, lon: g.lon, nx: tx, ny: ty, hasCallout: Boolean(c.calloutTip) });
+    rawGeoO45.push({
+      lat: g.lat,
+      lon: g.lon,
+      nx: tx,
+      ny: ty,
+      hasCallout: Boolean(c.calloutTip),
+      isBordered: c.source === 'o45-bordered-barrier',
+    });
   }
   const geoO45 = [];
   const usedO45 = new Array(rawGeoO45.length).fill(false);
@@ -504,6 +511,7 @@ export function projectClosureThroughTransform(
       nx: grp.reduce((s, p) => s + p.nx, 0) / grp.length,
       ny: grp.reduce((s, p) => s + p.ny, 0) / grp.length,
       weight: grp.length,
+      isBordered: grp.some((p) => p.isBordered),
     });
   }
 
@@ -577,6 +585,40 @@ export function projectClosureThroughTransform(
     }
   }
   return null;
+}
+
+// Build a Minimum Spanning Tree (Prim's algorithm) connecting 2..N O45 barriers in a work zone
+// so 3- or 4-way junction closures (e.g. Ravnkilde) connect every O45 barrier without redundant loops.
+export function buildO45SpanningEdges(points, { minDistM = 18, maxDistM = 5000 } = {}) {
+  if (!Array.isArray(points) || points.length < 2) return [];
+  const n = points.length;
+  const inTree = new Array(n).fill(false);
+  inTree[0] = true;
+  const edges = [];
+  for (let step = 1; step < n; step++) {
+    let bestU = -1;
+    let bestV = -1;
+    let bestD = Infinity;
+    for (let u = 0; u < n; u++) {
+      if (!inTree[u]) continue;
+      for (let v = 0; v < n; v++) {
+        if (inTree[v]) continue;
+        const d = haversineMeters(points[u], points[v]);
+        if (d >= minDistM && d <= maxDistM && d < bestD) {
+          bestD = d;
+          bestU = u;
+          bestV = v;
+        }
+      }
+    }
+    if (bestU === -1 || bestV === -1) break;
+    inTree[bestV] = true;
+    edges.push([
+      [points[bestU].lat, points[bestU].lon],
+      [points[bestV].lat, points[bestV].lon],
+    ]);
+  }
+  return edges;
 }
 
 // Compute a Leaflet-compatible rotated/scaled transparent Canvas overlay layer

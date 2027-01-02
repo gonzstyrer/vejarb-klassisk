@@ -42,6 +42,7 @@ import {
   selectBestAutoTransform,
   nudgeOverlayTransform,
   projectClosureThroughTransform,
+  buildO45SpanningEdges,
   estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
 } from '../geo-overlay.js';
@@ -981,6 +982,15 @@ await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gul
   });
   assert.equal(ruralO45?.source, 'o45-barriers', 'Skal forbinde O45-bomme på 2-5 km landevejsstrækninger');
   assert.equal(ruralO45?.segments?.[0]?.length, 2);
+
+  // 4-way junction closure (4 O45 barriers, e.g. Ravnkilde) builds a 3-edge MST connecting all 4 barriers
+  const mst4 = buildO45SpanningEdges([
+    { lat: 56.7590, lon: 9.7540 },
+    { lat: 56.7618, lon: 9.7556 },
+    { lat: 56.7600, lon: 9.7595 },
+    { lat: 56.7625, lon: 9.7596 },
+  ]);
+  assert.equal(mst4.length, 3, '4 O45-bomme skal forbindes med 3 spærrede grene via MST');
 });
 
 console.log(`\nFærdig: ${passed} tests gennemført${process.exitCode ? ' (MED FEJL)' : ' (ALLE BESTÅET)'}.`);

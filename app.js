@@ -26,10 +26,11 @@ import {
   selectBestAutoTransform,
   nudgeOverlayTransform,
   projectClosureThroughTransform,
+  buildO45SpanningEdges,
   createRotatedPlanLeafletLayer,
   estimatePlanMercatorWidth,
   matchPlanImageToBasemap,
-} from './geo-overlay.js?v=20270102a';
+} from './geo-overlay.js?v=20270102c';
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
@@ -1348,14 +1349,8 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
   );
 
   const projectedSegs = [];
-  // Special case: 2+ O45 barriers detected on a verified overlay -> route directly between the two O45 barriers along the road!
+  // Special case: 2+ O45 barriers detected on a verified overlay -> connect ALL work-zone O45 barriers along the road(s)!
   if (proj?.source === 'o45-barriers' && Array.isArray(proj.o45Points) && proj.o45Points.length >= 2) {
-    let o45Pair = proj.segments?.[0]?.length >= 2 ? proj.segments[0] : [
-      [proj.o45Points[0].lat, proj.o45Points[0].lon],
-      [proj.o45Points[1].lat, proj.o45Points[1].lon],
-    ];
-    // Scale-aware road snap for O45 barriers: tight 42 m on dense city plans (e.g. Blåsigvej),
-    // up to 320 m perpendicular onto the named primary road on 1:10.000+ overview plans (e.g. Hylholtvej with callout pins!)
     const scaleM = tf.scaleMPerUnit || 1000;
     const strictLimitM = Math.max(42, Math.min(320, Math.round(scaleM * 0.032)));
     const fallbackLimitM = Math.max(75, Math.min(420, Math.round(scaleM * 0.045)));
@@ -1366,7 +1361,13 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
       ...(state.lastParsed?.streetCandidates || []),
     ].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
 
-    if (o45RoadCands.length && proj.o45Points.length >= 2 && $('chk-snap-road')?.checked) {
+    // Red-bordered O45 barriers (e.g. MapCentia/NT plans like Ravnkilde & Oue) sit directly on the closed roads
+    // and may span multiple street names at a junction — NEVER discard them just because OCR only guessed 1 street!
+    const allBordered = proj.o45Points.every((p) => p.isBordered);
+    const hasHighConfRoad = state.lastResolved?.confidence === 'high' && o45RoadCands.length > 0;
+    let activeO45Pts = proj.o45Points.slice(0, 6);
+
+    if (!allBordered && hasHighConfRoad && $('chk-snap-road')?.checked) {
       const snappedAll = [];
       for (const pt of proj.o45Points.slice(0, 8)) {
         try {
@@ -1379,32 +1380,26 @@ async function projectDetectedCvToMap({ requireSnap = false } = {}) {
       const strictOnRoad = snappedAll.filter((p) => p.dist <= strictLimitM);
       const onRoad = strictOnRoad.length >= 2 ? strictOnRoad : snappedAll;
       if (onRoad.length >= 2) {
-        // Pick the two road-snapped O45 barriers spanning the work zone (18..5000 m apart)
-        let bestPairPts = null;
-        let bestSpan = 0;
-        for (let i = 0; i < onRoad.length; i++) {
-          for (let j = i + 1; j < onRoad.length; j++) {
-            const dLat = (onRoad[j].lat - onRoad[i].lat) * 111320;
-            const dLon = (onRoad[j].lon - onRoad[i].lon) * 111320 * Math.cos((onRoad[i].lat * Math.PI) / 180);
-            const d = Math.hypot(dLat, dLon);
-            if (d >= 18 && d <= 5000 && d > bestSpan) {
-              bestSpan = d;
-              bestPairPts = [
-                [onRoad[i].lat, onRoad[i].lon],
-                [onRoad[j].lat, onRoad[j].lon],
-              ];
-            }
-          }
-        }
-        if (bestPairPts) o45Pair = bestPairPts;
+        activeO45Pts = onRoad;
       }
     }
-    // Pass empty preferredRoad so OSRM routes the entire closure across road name changes (e.g. Ny Hadsundvej -> Valsgaardvej)
-    const routed = $('chk-snap-road')?.checked
-      ? await snapPointsToRoadOsrm(o45Pair, '')
-      : o45Pair;
-    if (routed?.length >= 2) {
-      projectedSegs.push(routed);
+
+    // Connect all active O45 barriers via Minimum Spanning Tree (1 edge for 2 barriers, 3 edges for 4-way junction closure)
+    const mstEdges = buildO45SpanningEdges(activeO45Pts, { minDistM: 18, maxDistM: 5000 });
+    const edgesToRoute = mstEdges.length
+      ? mstEdges
+      : proj.segments?.[0]?.length >= 2
+        ? [proj.segments[0]]
+        : [[[activeO45Pts[0].lat, activeO45Pts[0].lon], [activeO45Pts[1].lat, activeO45Pts[1].lon]]];
+
+    for (const edge of edgesToRoute) {
+      // Pass empty preferredRoad so OSRM routes cleanly across road name changes (e.g. Bygaden -> Tradsvejen -> Sømosevej)
+      const routed = $('chk-snap-road')?.checked
+        ? await snapPointsToRoadOsrm(edge, '')
+        : edge;
+      if (routed?.length >= 2) {
+        projectedSegs.push(routed);
+      }
     }
   } else if (proj?.center) {
     const isGeoPdf = tf.kind === 'affine';
