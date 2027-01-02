@@ -345,13 +345,15 @@ function traceO45CalloutTip(data, width, height, box) {
       }
       len = lastHit;
       if (len >= minLen && len > bestLen) {
-        // Reject thick solid black borders/title-blocks by checking that the line is narrow perpendicular to its direction
-        const midX = sx + ux * (len * 0.5);
-        const midY = sy + uy * (len * 0.5);
-        const perpDark =
-          (isDark(midX - uy * 5, midY + ux * 5) ? 1 : 0) +
-          (isDark(midX + uy * 5, midY - ux * 5) ? 1 : 0);
-        if (perpDark === 2) continue;
+        // Reject thick solid black borders, title-blocks, or black roadworks icons by verifying the leader line is narrow along its length
+        let perpHits = 0;
+        for (const frac of [0.25, 0.5, 0.75]) {
+          const mx = sx + ux * (len * frac);
+          const my = sy + uy * (len * frac);
+          if (isDark(mx - uy * 5, my + ux * 5)) perpHits++;
+          if (isDark(mx + uy * 5, my - ux * 5)) perpHits++;
+        }
+        if (perpHits >= 2) continue;
         bestLen = len;
         bestTip = {
           nx: Number(Math.max(0, Math.min(1, (sx + ux * len) / width)).toFixed(5)),
@@ -395,6 +397,7 @@ function traceO45CalloutTip(data, width, height, box) {
   const o45Visited = new Uint8Array(ow * oh);
   const o45Queue = new Int32Array(ow * oh);
   const o45Stripes = [];
+  const borderedO45 = [];
   for (let gy = oby; gy < oh - oby; gy++) {
     for (let gx = obx; gx < ow - obx; gx++) {
       const startIdx = gy * ow + gx;
@@ -436,7 +439,7 @@ function traceO45CalloutTip(data, width, height, box) {
       const diagSpan = Math.hypot(spanX, spanY) * o45Stride;
       const areaPx = cnt * o45Stride * o45Stride;
       const lightRatio = lightNeighbors / Math.max(1, cnt);
-      // Individual O45 red stripe: compact (5..900 px area, 3..55 px span), bordered by white/light pixels
+      // Case A: Individual unbordered O45 red stripe (compact 5..900 px area, 3..55 px span, bordered by white/light pixels)
       if (areaPx >= 5 && areaPx <= 900 && diagSpan >= 3 && diagSpan <= 55 && lightRatio >= 0.35) {
         o45Stripes.push({
           nx: Number((((minX + maxX) * 0.5) / ow).toFixed(5)),
@@ -445,53 +448,157 @@ function traceO45CalloutTip(data, width, height, box) {
           areaPx,
         });
       }
+      // Case B: Red-bordered O45 barrier (single connected red frame enclosing 2..7 white diagonal stripe holes)
+      if (areaPx >= 180 && areaPx <= 6000 && diagSpan >= 24 && diagSpan <= 180 && spanX >= 6 && spanY >= 6) {
+        const bw = spanX + 3;
+        const bh = spanY + 3;
+        if (bw * bh <= 40000) {
+          const ext = new Uint8Array(bw * bh);
+          const hq = new Int32Array(bw * bh);
+          let hHead = 0, hTail = 0;
+          const isLocalRed = (lx, ly) => {
+            const gx2 = minX - 1 + lx;
+            const gy2 = minY - 1 + ly;
+            if (gx2 < 0 || gx2 >= ow || gy2 < 0 || gy2 >= oh) return false;
+            return o45RedMask[gy2 * ow + gx2] === 1;
+          };
+          // Seed flood-fill from padded border (always outside the red frame)
+          for (let lx = 0; lx < bw; lx++) {
+            ext[lx] = 1; hq[hTail++] = lx;
+            const bIdx = (bh - 1) * bw + lx;
+            ext[bIdx] = 1; hq[hTail++] = bIdx;
+          }
+          for (let ly = 1; ly < bh - 1; ly++) {
+            const lIdx = ly * bw;
+            ext[lIdx] = 1; hq[hTail++] = lIdx;
+            const rIdx = ly * bw + (bw - 1);
+            ext[rIdx] = 1; hq[hTail++] = rIdx;
+          }
+          while (hHead < hTail) {
+            const cur = hq[hHead++];
+            const lx = cur % bw;
+            const ly = (cur - lx) / bw;
+            const nbs = [
+              [lx - 1, ly], [lx + 1, ly], [lx, ly - 1], [lx, ly + 1],
+            ];
+            for (const [nx2, ny2] of nbs) {
+              if (nx2 < 0 || nx2 >= bw || ny2 < 0 || ny2 >= bh) continue;
+              const ni = ny2 * bw + nx2;
+              if (ext[ni] || isLocalRed(nx2, ny2)) continue;
+              ext[ni] = 1;
+              hq[hTail++] = ni;
+            }
+          }
+          // Count enclosed interior white/light holes (the diagonal white stripes inside a red-bordered O45 barrier!)
+          const holes = [];
+          for (let ly = 1; ly < bh - 1; ly++) {
+            for (let lx = 1; lx < bw - 1; lx++) {
+              const li = ly * bw + lx;
+              if (ext[li] || isLocalRed(lx, ly)) continue;
+              let hh = 0, ht = 0;
+              hq[ht++] = li;
+              ext[li] = 1;
+              let hCnt = 0, hLight = 0, sxH = 0, syH = 0;
+              while (hh < ht) {
+                const c2 = hq[hh++];
+                const cx2 = c2 % bw;
+                const cy2 = (c2 - cx2) / bw;
+                hCnt++;
+                sxH += minX - 1 + cx2;
+                syH += minY - 1 + cy2;
+                const gx2 = minX - 1 + cx2;
+                const gy2 = minY - 1 + cy2;
+                if (gx2 >= 0 && gx2 < ow && gy2 >= 0 && gy2 < oh && o45LightMask[gy2 * ow + gx2]) hLight++;
+                const nbs = [
+                  [cx2 - 1, cy2], [cx2 + 1, cy2], [cx2, cy2 - 1], [cx2, cy2 + 1],
+                ];
+                for (const [nx2, ny2] of nbs) {
+                  if (nx2 < 0 || nx2 >= bw || ny2 < 0 || ny2 >= bh) continue;
+                  const ni = ny2 * bw + nx2;
+                  if (ext[ni] || isLocalRed(nx2, ny2)) continue;
+                  ext[ni] = 1;
+                  hq[ht++] = ni;
+                }
+              }
+              const hAreaPx = hCnt * o45Stride * o45Stride;
+              if (hAreaPx >= 10 && hAreaPx <= areaPx * 0.65 && hLight / Math.max(1, hCnt) >= 0.45) {
+                holes.push({ cx: sxH / hCnt, cy: syH / hCnt, areaPx: hAreaPx });
+              }
+            }
+          }
+          if (holes.length >= 2 && holes.length <= 8) {
+            // Use the centroid of the enclosed white stripes (immune to any red detour arrow touching one corner!)
+            const cxMean = holes.reduce((s, h) => s + h.cx, 0) / holes.length;
+            const cyMean = holes.reduce((s, h) => s + h.cy, 0) / holes.length;
+            borderedO45.push({
+              nx: Number((cxMean / ow).toFixed(5)),
+              ny: Number((cyMean / oh).toFixed(5)),
+              calloutTip: null,
+              stripes: holes.length + 1,
+              source: 'o45-bordered-barrier',
+            });
+          }
+        }
+      }
     }
   }
 
-  // Merge nearby O45 stripe pieces (an O45 barrier has 2-6 red stripes separated by white stripes!)
+  // Merge nearby O45 stripe pieces (an O45 barrier has 2-7 similarly-sized red stripes separated by white stripes!)
   const mergedO45 = [];
   const used = new Uint8Array(o45Stripes.length);
   for (let i = 0; i < o45Stripes.length; i++) {
     if (used[i]) continue;
     used[i] = 1;
     const cluster = [o45Stripes[i]];
-    // Iteratively grow cluster so a 4-5 stripe O45 barrier chains cleanly even when tilted
+    // Iteratively grow cluster with similar-sized stripes so thick O45 barriers never merge into thin red dashed detour lines
     for (let k = 0; k < cluster.length; k++) {
       const ref = cluster[k];
-      const maxLinkPx = Math.max(22, Math.min(42, (ref.spanPx || 10) * 2.4));
+      const maxLinkPx = Math.max(22, Math.min(46, (ref.spanPx || 10) * 2.4));
       for (let j = 0; j < o45Stripes.length; j++) {
         if (used[j]) continue;
-        const d = Math.hypot((o45Stripes[j].nx - ref.nx) * width, (o45Stripes[j].ny - ref.ny) * height);
+        const cand = o45Stripes[j];
+        const areaRatio = Math.max(ref.areaPx, cand.areaPx) / Math.max(1, Math.min(ref.areaPx, cand.areaPx));
+        if (areaRatio > 2.6) continue;
+        const d = Math.hypot((cand.nx - ref.nx) * width, (cand.ny - ref.ny) * height);
         if (d <= maxLinkPx) {
           used[j] = 1;
-          cluster.push(o45Stripes[j]);
+          cluster.push(cand);
         }
       }
     }
+    // Reject long dashed lines (> 9 dashes or > 140 px bounding box — e.g. red dashed detour routes)
+    let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
+    for (const c of cluster) {
+      const px = c.nx * width;
+      const py = c.ny * height;
+      const r = Math.max(6, (c.spanPx || 10) * 0.5);
+      if (px - r < bMinX) bMinX = px - r;
+      if (px + r > bMaxX) bMaxX = px + r;
+      if (py - r < bMinY) bMinY = py - r;
+      if (py + r > bMaxY) bMaxY = py + r;
+    }
+    const clusterSpanPx = Math.hypot(bMaxX - bMinX, bMaxY - bMinY);
+    if (cluster.length > 9 || clusterSpanPx > 140) continue;
+
     // Require >= 3 stripes for very tiny fragments (< 14 px area), or >= 2 stripes for normal-sized stripes
     const avgArea = cluster.reduce((s, c) => s + c.areaPx, 0) / cluster.length;
     if (cluster.length >= 3 || (cluster.length >= 2 && avgArea >= 16)) {
       const avgX = cluster.reduce((s, c) => s + c.nx, 0) / cluster.length;
       const avgY = cluster.reduce((s, c) => s + c.ny, 0) / cluster.length;
-      let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
-      for (const c of cluster) {
-        const px = c.nx * width;
-        const py = c.ny * height;
-        const r = Math.max(6, (c.spanPx || 10) * 0.5);
-        if (px - r < bMinX) bMinX = px - r;
-        if (px + r > bMaxX) bMaxX = px + r;
-        if (py - r < bMinY) bMinY = py - r;
-        if (py + r > bMaxY) bMaxY = py + r;
-      }
       const calloutTip = traceO45CalloutTip(data, width, height, { minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY });
       mergedO45.push({
         nx: Number(avgX.toFixed(5)),
         ny: Number(avgY.toFixed(5)),
         calloutTip: calloutTip || null,
         stripes: cluster.length,
+        avgArea: Math.round(avgArea),
         source: 'o45-stripe-cluster',
       });
     }
+  }
+  for (const bo of borderedO45) {
+    const dup = mergedO45.some((m) => Math.hypot((m.nx - bo.nx) * width, (m.ny - bo.ny) * height) < 30);
+    if (!dup) mergedO45.push(bo);
   }
 
   // Filter out thin straight red callout arrows originating from large yellow/white info boxes (e.g. Colas/Ndr Truevej/Valsgård)

@@ -941,6 +941,36 @@ await test('matchPlanImageToBasemap genfinder nord-op kort trods røde pile, gul
   assert.ok(cvRes.o45Candidates.length >= 1, 'Skal finde lille O45-bom på gul landevej i høj opløsning');
   assert.equal(cvRes.redSegments.length, 0, 'Tynd rød henvisningspil fra gul infoboks skal filtreres fra');
 
+  // Red-bordered O45 barrier (single red frame with enclosed white stripes) is detected even next to a red dashed detour line
+  const bw2 = 800, bh2 = 400;
+  const img2 = new Uint8ClampedArray(bw2 * bh2 * 4).fill(245);
+  for (let i = 3; i < img2.length; i += 4) img2[i] = 255;
+  const setPx2 = (x, y, r, g, b) => {
+    if (x < 0 || x >= bw2 || y < 0 || y >= bh2) return;
+    const p = (y * bw2 + x) * 4;
+    img2[p] = r; img2[p + 1] = g; img2[p + 2] = b; img2[p + 3] = 255;
+  };
+  // Draw a long red dashed detour line (30 dashes) — must NOT become an O45 barrier
+  for (let d = 0; d < 30; d++) {
+    const dx0 = 120 + d * 14;
+    for (let dx = 0; dx < 7; dx++) {
+      for (let dy = 0; dy < 3; dy++) setPx2(dx0 + dx, 80 + dy, 232, 35, 35);
+    }
+  }
+  // Draw a red-bordered O45 barrier with 3 enclosed white stripes
+  for (let y = 200; y <= 230; y++) {
+    for (let x = 340; x <= 420; x++) setPx2(x, y, 232, 35, 35);
+  }
+  for (let s = 0; s < 3; s++) {
+    const sx0 = 350 + s * 22;
+    for (let y = 204; y <= 226; y++) {
+      for (let x = sx0; x < sx0 + 11; x++) setPx2(x, y, 255, 255, 255);
+    }
+  }
+  const cvRes2 = detectClosureFeaturesFromImageData({ width: bw2, height: bh2, data: img2 });
+  assert.equal(cvRes2.o45Candidates.length, 1, 'Skal finde rød-indrammet O45-bom og afvise lang rød stiplet omkørselslinje');
+  assert.equal(cvRes2.o45Candidates[0].source, 'o45-bordered-barrier');
+
   // Long rural O45 pair (~2.2 km apart, <= 5000 m) projects cleanly as o45-barriers
   const tfRural = computeHelmertTransform({ x: 0, y: 0 }, { x: 1, y: 1 }, { lat: 56.71, lon: 9.75 }, { lat: 56.63, lon: 9.95 }, { aspect: 2.0 });
   const ruralO45 = projectClosureThroughTransform(tfRural, {

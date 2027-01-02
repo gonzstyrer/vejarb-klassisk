@@ -33,7 +33,7 @@ import {
 import {
   detectClosureFeaturesFromImageData,
   extractPdfRedVectorPaths,
-} from './cv-detect.js?v=20270102a';
+} from './cv-detect.js?v=20270102b';
 import {
   polyLengthM,
   trimOsrmRouteToPreferredRoad,
@@ -1279,7 +1279,10 @@ function activatePlanOverlay(
       // Ensure drawing mode is ready right away for click-through drawing on the overlay
       setDrawMode('closure');
 
-      if (autoProjectCv && hasProjectableCv) {
+      const shouldRunAutoProject =
+        hasProjectableCv &&
+        (autoProjectCv === true || (autoProjectCv === 'o45-only' && previewProj.source === 'o45-barriers'));
+      if (shouldRunAutoProject) {
         const applied = await projectDetectedCvToMap({ requireSnap });
         if (applied && meta) {
           const kindTxt =
@@ -2367,16 +2370,21 @@ async function runClassicAnalysis({ forceOcr = false } = {}) {
         if (ov?.transform) {
           autoOverlayLabel = ov.label;
           // Respect user preference: let a verified overlay automatically place/refine the closure when text only found
-          // a road, town, or single junction, while preserving exact multi-point stretches (house-number range, between-streets, town-to-town).
-          const hasExactTextClosure = /^(?:Indlejret koordinat|OpenStreetMap husnummer-interval|OpenStreetMap strækning mellem|OpenStreetMap by-til-by)/i.test(
+          // a road, town, or single junction. For coarse town-to-town ("by-til-by") closures, refine ONLY if 2+ O45 barriers are found!
+          const isTownToTown = /^OpenStreetMap by-til-by/i.test(resolved.method || '');
+          const hasExactTextClosure = /^(?:Indlejret koordinat|OpenStreetMap husnummer-interval|OpenStreetMap strækning mellem)/i.test(
             resolved.method || ''
           );
           const isImplicitCross = resolved.method === 'OpenStreetMap kort-tværveje';
           const shouldAutoProject =
             ov.kind === 'geopdf' ||
             state.closureSegments.length === 0 ||
-            (!hasExactTextClosure && ov.confidence === 'high') ||
-            (isImplicitCross && ov.confidence === 'high');
+            (!hasExactTextClosure && !isTownToTown && ov.confidence === 'high') ||
+            (isImplicitCross && ov.confidence === 'high')
+              ? true
+              : isTownToTown && ov.confidence === 'high'
+                ? 'o45-only'
+                : false;
           overlayAppliedClosure = await activatePlanOverlay(ov.transform, ov.label, {
             autoProjectCv: shouldAutoProject,
             requireSnap: isImplicitCross && state.closureSegments.length > 0,
